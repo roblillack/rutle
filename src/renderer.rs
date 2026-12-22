@@ -18,6 +18,7 @@ use crate::render_context::{RevealTag, RevealTagKind};
 use crate::theme::{FontSettings, Theme};
 use std::fmt;
 use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// A search match in the document
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +49,16 @@ pub struct LayoutLine {
     visual_char_end: usize,
     /// Visual elements on this line
     runs: Vec<VisualRun>,
+}
+
+impl LayoutLine {
+    /// How many reveal tags the line has at `offset`.
+    fn reveal_tags_at(&self, offset: usize) -> usize {
+        self.runs
+            .iter()
+            .filter(|run| run.reveal_tag.is_some() && run.char_range.0 == offset)
+            .count()
+    }
 }
 
 impl LayoutLine {}
@@ -102,6 +113,64 @@ fn push_line(
     ranges.push((start, end));
     wraps.push(wrapped);
     lines.push(std::mem::take(current_line));
+}
+
+/// Wrap to the next line if something `fit_width` wide, about to be placed at
+/// `char_offset`, doesn't fit on the current one.
+///
+/// Lines only break at whitespace. Where there is none in front of what is about
+/// to be placed, as between a link and the comma after it, the word it continues
+/// moves to the next line with it: everything since the last whitespace. Only a
+/// word that is too long for a line of its own is broken there.
+#[allow(clippy::too_many_arguments)]
+fn wrap_to_fit(
+    lines: &mut Vec<Vec<VisualRun>>,
+    line_ranges: &mut Vec<(usize, usize)>,
+    line_wraps: &mut Vec<bool>,
+    current_line: &mut Vec<VisualRun>,
+    current_x: &mut i32,
+    current_y: &mut i32,
+    start_x: i32,
+    width: i32,
+    line_height: i32,
+    char_offset: usize,
+    fit_width: i32,
+) {
+    if *current_x + fit_width <= start_x + width || *current_x <= start_x {
+        return;
+    }
+    // Reveal tags are no text, so whether the line can break next to one is up to
+    // the text in front of it.
+    let is_text = |run: &VisualRun| run.char_range.0 < run.char_range.1;
+    let mut word_start = current_line.len();
+    while let Some(last) = current_line[..word_start].iter().rposition(is_text) {
+        if current_line[last].text.ends_with(char::is_whitespace) {
+            break;
+        }
+        word_start = last;
+    }
+    let mut word = Vec::new();
+    if current_line[..word_start].iter().any(is_text)
+        && let Some(first) = current_line.get(word_start)
+        && *current_x - first.x + fit_width <= width
+    {
+        word = current_line.split_off(word_start);
+    }
+    push_line(
+        lines,
+        line_ranges,
+        line_wraps,
+        current_line,
+        char_offset,
+        true,
+    );
+    let shift = word.first().map_or(*current_x, |run| run.x) - start_x;
+    for run in &mut word {
+        run.x -= shift;
+    }
+    *current_x -= shift;
+    *current_y += line_height;
+    *current_line = word;
 }
 
 /// Build a [`VisualRun`] for content text with the given resolved style.
@@ -171,19 +240,20 @@ fn push_token_wrapped(
     let must_break = break_long_words && width > 0 && token_width > width;
     if !must_break {
         // Wrap to the next line if it doesn't fit and we're not already at the
-        // line start, then place the whole token (original behavior).
-        if *current_x + fit_width > start_x + width && *current_x > start_x {
-            push_line(
-                lines,
-                line_ranges,
-                line_wraps,
-                current_line,
-                char_base,
-                true,
-            );
-            *current_x = start_x;
-            *current_y += line_height;
-        }
+        // line start, then place the whole token.
+        wrap_to_fit(
+            lines,
+            line_ranges,
+            line_wraps,
+            current_line,
+            current_x,
+            current_y,
+            start_x,
+            width,
+            line_height,
+            char_base,
+            fit_width,
+        );
         current_line.push(run_from_style(
             cut(0, text.len()),
             *current_x,
@@ -648,18 +718,19 @@ fn push_reveal_tag(
         let (pad, point) = reveal_tag_metrics(style.font_size);
         tag_width += 2 * pad + point;
     }
-    if *current_x + tag_width > start_x + width && *current_x > start_x {
-        push_line(
-            lines,
-            line_ranges,
-            line_wraps,
-            current_line,
-            char_offset,
-            true,
-        );
-        *current_x = start_x;
-        *current_y += line_height;
-    }
+    wrap_to_fit(
+        lines,
+        line_ranges,
+        line_wraps,
+        current_line,
+        current_x,
+        current_y,
+        start_x,
+        width,
+        line_height,
+        char_offset,
+        tag_width,
+    );
     current_line.push(VisualRun {
         text: label.into(),
         x: *current_x,
@@ -1362,7 +1433,7 @@ impl Renderer {
         }
         let line = &self.layout_lines[line_index];
         if line.char_start == line.char_end {
-            return offset == line.char_start;
+            return offset == line.char_start && !self.continues_below(line_index, offset);
         }
         if offset < line.char_start {
             return false;
@@ -1371,9 +1442,69 @@ impl Renderer {
             return true;
         }
         if offset == line.char_end && line.visual_char_end == line.char_end {
-            return true;
+            return !self.continues_below(line_index, offset);
         }
         self.is_last_visual_line_in_block(line_index) && offset == line.char_end
+    }
+
+    /// Whether a later visual line of the same block starts with the text at
+    /// `offset`. A word that is too long for a line can wrap without whitespace at
+    /// the break, where a link in it ends, say. The end of the one line and the
+    /// start of the other are the same offset then, and it belongs to the line
+    /// whose text it is in front of.
+    fn continues_below(&self, line_index: usize, offset: usize) -> bool {
+        let block_index = self.layout_lines[line_index].block_index;
+        self.layout_lines[line_index + 1..]
+            .iter()
+            .take_while(|line| line.block_index == block_index && line.char_start <= offset)
+            .any(|line| line.char_start == offset && line.char_end > offset)
+    }
+
+    /// The last offset the caret can have on a visual line: its end or, where the
+    /// line wraps and its end belongs to the next one, in front of its last
+    /// character.
+    fn last_caret_offset(&self, line_index: usize) -> usize {
+        let line = &self.layout_lines[line_index];
+        if line.char_start == line.char_end
+            || self.offset_belongs_to_line(line_index, line.char_end)
+        {
+            return line.char_end;
+        }
+        line.runs
+            .iter()
+            .rev()
+            .find(|run| run.char_range.0 < run.char_range.1)
+            .and_then(|run| {
+                let (last, _) = run.text.grapheme_indices(true).next_back()?;
+                Some(run.char_range.0 + last)
+            })
+            .unwrap_or(line.char_start)
+    }
+
+    /// How many of the reveal tags at `offset` are on visual lines of the block
+    /// above `line_index`.
+    fn reveal_tags_above(&self, line_index: usize, offset: usize) -> usize {
+        let block_index = self.layout_lines[line_index].block_index;
+        self.layout_lines[..line_index]
+            .iter()
+            .rev()
+            .take_while(|line| line.block_index == block_index && line.char_end >= offset)
+            .map(|line| line.reveal_tags_at(offset))
+            .sum()
+    }
+
+    /// Put the cursor at `pos`, on the visual line `line_index`: past the reveal
+    /// tags at that offset which are on the lines above.
+    fn set_cursor_on_line(&mut self, line_index: usize, pos: DocumentPosition, extend: bool) {
+        let tags_above = self.reveal_tags_above(line_index, pos.offset);
+        if extend {
+            self.editor.extend_selection_to(pos);
+        } else {
+            self.editor.set_cursor(pos);
+        }
+        if tags_above > 0 {
+            self.editor.set_cursor_reveal_stop(tags_above);
+        }
     }
 
     /// Get the character offset within the visual line for a given position.
@@ -1419,7 +1550,21 @@ impl Renderer {
 
     fn current_line_index_for_cursor(&self) -> Option<usize> {
         let cursor = self.editor.cursor();
-        self.line_index_for_pos(&cursor.path, cursor.offset)
+        let index = self.line_index_for_pos(&cursor.path, cursor.offset)?;
+        if !self.reveal_codes() {
+            return Some(index);
+        }
+        // In front of a reveal tag that is on a line above, the caret is there.
+        let stop = self.editor.cursor_reveal_stop();
+        let block_index = self.layout_lines[index].block_index;
+        let mut line_index = index;
+        while line_index > 0
+            && self.layout_lines[line_index - 1].block_index == block_index
+            && self.reveal_tags_above(line_index, cursor.offset) > stop
+        {
+            line_index -= 1;
+        }
+        Some(line_index)
     }
 
     /// The index of the visual line that owns `(path, offset)`. Prefers the line
@@ -1455,12 +1600,14 @@ impl Renderer {
         self.cursor_preferred_line_offset = self.visual_line_offset(pos);
     }
 
-    fn get_preferred_pos_for_line(&self, line: &LayoutLine) -> DocumentPosition {
+    fn get_preferred_pos_for_line(&self, line_index: usize) -> DocumentPosition {
+        let line = &self.layout_lines[line_index];
         let preferred_offset = self
             .cursor_preferred_line_offset
             .unwrap_or(self.visual_line_offset(self.editor.cursor()).unwrap_or(0));
 
-        let line_visual_len = line.visual_char_end.saturating_sub(line.char_start);
+        let line_end = line.visual_char_end.min(self.last_caret_offset(line_index));
+        let line_visual_len = line_end.saturating_sub(line.char_start);
         let effective_offset = preferred_offset.min(line_visual_len);
 
         self.pos_at_index(line.block_index, line.char_start + effective_offset)
@@ -1483,7 +1630,10 @@ impl Renderer {
         if self.block_is_table(line.block_index) {
             self.pos_at_index(line.block_index, 0)
         } else {
-            self.get_preferred_pos_for_line(line)
+            // Inside of a raw unit there is no place for the caret. It would end up
+            // in front of the unit, which can be on another line if the unit wraps.
+            let pos = self.get_preferred_pos_for_line(target_idx);
+            tree_walk::clamp_position(self.editor.document(), &pos)
         }
     }
 
@@ -1520,7 +1670,7 @@ impl Renderer {
         // Treat a table as a single stop: skip up over all of its lines to the
         // line directly above it.
         let cur_block = self.layout_lines[cur_idx].block_index;
-        let target_idx = if self.block_is_table(cur_block) {
+        let mut target_idx = if self.block_is_table(cur_block) {
             let mut first = cur_idx;
             while first > 0 && self.layout_lines[first - 1].block_index == cur_block {
                 first -= 1;
@@ -1533,12 +1683,19 @@ impl Renderer {
             cur_idx - 1
         };
 
-        let new_pos = self.vertical_target_pos(target_idx);
-        if extend {
-            self.editor.extend_selection_to(new_pos);
-        } else {
-            self.editor.set_cursor(new_pos);
-        }
+        // Skip lines of nothing but reveal tags, whose sole offset is the start of
+        // the current line (see `move_cursor_visual_down`).
+        let new_pos = loop {
+            let candidate = self.vertical_target_pos(target_idx);
+            if self.line_index_for_pos(&candidate.path, candidate.offset) != Some(cur_idx) {
+                break candidate;
+            }
+            if target_idx == 0 {
+                return;
+            }
+            target_idx -= 1;
+        };
+        self.set_cursor_on_line(target_idx, new_pos, extend);
     }
 
     /// Move cursor one visual line down, using wrapped lines when applicable.
@@ -1598,11 +1755,7 @@ impl Renderer {
             }
             target_idx += 1;
         };
-        if extend {
-            self.editor.extend_selection_to(new_pos);
-        } else {
-            self.editor.set_cursor(new_pos);
-        }
+        self.set_cursor_on_line(target_idx, new_pos, extend);
     }
 
     /// Move cursor to the beginning of the current visual line.
@@ -1640,11 +1793,7 @@ impl Renderer {
         }
 
         let new_pos = self.pos_at_index(line.block_index, line.char_start);
-        if extend {
-            self.editor.extend_selection_to(new_pos.clone());
-        } else {
-            self.editor.set_cursor(new_pos.clone());
-        }
+        self.set_cursor_on_line(line_idx, new_pos.clone(), extend);
         self.record_preferred_pos(new_pos);
     }
 
@@ -1686,13 +1835,7 @@ impl Renderer {
             return;
         }
 
-        let mut target_offset = line.char_end;
-        while target_offset > line.char_start
-            && !self.offset_belongs_to_line(line_idx, target_offset)
-        {
-            target_offset -= 1;
-        }
-
+        let target_offset = self.last_caret_offset(line_idx);
         let new_pos = self.pos_at_index(line.block_index, target_offset);
         if extend {
             self.editor.extend_selection_to(new_pos.clone());
@@ -3741,39 +3884,21 @@ impl Renderer {
     pub fn cursor_column(&self, ctx: &mut dyn RenderContext) -> Option<usize> {
         let (cx, _cy, _h) = self.get_cursor_visual_position(ctx)?;
         let cursor = self.editor.cursor();
-        let cur_idx = self.index_for_path(&cursor.path);
+        let line = &self.layout_lines[self.current_line_index_for_cursor()?];
         // In reveal-codes mode the inline tags inflate the visual x, so report a
         // character column relative to the line's text start instead — classic
         // Pure counted the document characters, not the on-screen tag glyphs.
         if self.reveal_codes() {
-            for (idx, line) in self.layout_lines.iter().enumerate() {
-                if Some(line.block_index) != cur_idx {
-                    continue;
-                }
-                if !self.offset_belongs_to_line(idx, cursor.offset) {
-                    continue;
-                }
-                return Some(cursor.offset.saturating_sub(line.char_start) + 1);
-            }
-            return None;
+            return Some(cursor.offset.saturating_sub(line.char_start) + 1);
         }
-        for (idx, line) in self.layout_lines.iter().enumerate() {
-            if Some(line.block_index) != cur_idx {
-                continue;
-            }
-            if !self.offset_belongs_to_line(idx, cursor.offset) {
-                continue;
-            }
-            let left = line
-                .runs
-                .iter()
-                .filter(|r| !(r.char_range.0 == r.char_range.1 && r.inline_index.is_none()))
-                .map(|r| r.x)
-                .min()
-                .unwrap_or(line.base_x);
-            return Some(((cx - left).max(0) + 1) as usize);
-        }
-        None
+        let left = line
+            .runs
+            .iter()
+            .filter(|r| !(r.char_range.0 == r.char_range.1 && r.inline_index.is_none()))
+            .map(|r| r.x)
+            .min()
+            .unwrap_or(line.base_x);
+        Some(((cx - left).max(0) + 1) as usize)
     }
 
     /// Layout-line accounting for a status bar that reports "content lines" the
@@ -3787,26 +3912,14 @@ impl Renderer {
     pub fn content_line_metrics(&self) -> ContentLineMetrics {
         let cursor = self.editor.cursor();
         let cur_idx = self.index_for_path(&cursor.path);
-        let mut cursor_line_ordinal = None;
-        let mut cursor_root_paragraph = None;
-        for (idx, line) in self.layout_lines.iter().enumerate() {
-            if Some(line.block_index) != cur_idx {
-                continue;
-            }
-            if !self.offset_belongs_to_line(idx, cursor.offset) {
-                continue;
-            }
-            cursor_line_ordinal = Some(idx);
-            cursor_root_paragraph = self
-                .layout_leaves
-                .get(line.block_index)
-                .and_then(|info| info.path.segments().first())
-                .map(|seg| match seg {
-                    PathSegment::Paragraph(p) => *p,
-                    _ => 0,
-                });
-            break;
-        }
+        let cursor_line_ordinal = self.current_line_index_for_cursor();
+        let cursor_root_paragraph = cursor_line_ordinal
+            .and_then(|idx| self.layout_leaves.get(self.layout_lines[idx].block_index))
+            .and_then(|info| info.path.segments().first())
+            .map(|seg| match seg {
+                PathSegment::Paragraph(p) => *p,
+                _ => 0,
+            });
         // A table emits LayoutLines only for its text rows; its horizontal grid
         // lines (top/separator/bottom — `row_y.len()` of them) are drawn from the
         // TableLayout and aren't LayoutLines. Classic Pure counted those border
@@ -3833,17 +3946,10 @@ impl Renderer {
     /// Get visual position of cursor (x, y, height) relative to widget
     fn get_cursor_visual_position(&self, ctx: &mut dyn RenderContext) -> Option<(i32, i32, i32)> {
         let cursor = self.editor.cursor();
-        let cur_idx = self.index_for_path(&cursor.path);
 
         // Find the layout line containing the cursor
-        for (idx, line) in self.layout_lines.iter().enumerate() {
-            if Some(line.block_index) != cur_idx {
-                continue;
-            }
-            if !self.offset_belongs_to_line(idx, cursor.offset) {
-                continue;
-            }
-
+        if let Some(line_index) = self.current_line_index_for_cursor() {
+            let line = &self.layout_lines[line_index];
             let mut x = line.base_x;
 
             for run in &line.runs {
@@ -3885,7 +3991,10 @@ impl Renderer {
             // already sits past it) and advance past the first `reveal_stop` of
             // them. With no tags here this leaves the text-based x untouched.
             if self.reveal_codes() {
-                let stop = self.editor.cursor_reveal_stop();
+                let stop = self
+                    .editor
+                    .cursor_reveal_stop()
+                    .saturating_sub(self.reveal_tags_above(line_index, cursor.offset));
                 let mut anchored = false;
                 let mut passed = 0usize;
                 for run in &line.runs {
@@ -5032,12 +5141,14 @@ The end.
         // Press Down repeatedly: the caret must reach the trailing "AFTER"
         // paragraph (the last leaf), not freeze on the bold list item.
         let last_path = TreePath::root(1);
-        let mut prev = display.editor().cursor();
+        // The caret can also move past a tag at the same offset, to the next line.
+        let caret = |d: &Renderer| (d.editor().cursor(), d.editor().cursor_reveal_stop());
+        let mut prev = caret(&display);
         let mut reached = false;
         for _ in 0..50 {
             display.move_cursor_visual_down(false, &mut ctx);
-            let cur = display.editor().cursor();
-            if cur.path == last_path {
+            let cur = caret(&display);
+            if cur.0.path == last_path {
                 reached = true;
                 break;
             }
@@ -5465,6 +5576,164 @@ The end.
             .expect("Cursor position should resolve with trailing hard break");
         assert_eq!(cursor_x, trailing_line.base_x);
         assert_eq!(cursor_y, trailing_line.y);
+    }
+
+    #[test]
+    fn lines_only_wrap_at_whitespace() {
+        let doc = crate::markdown_converter::markdown_to_document(
+            "The manager [Canoe](https://example.com), but **bold**, *it*alic and `code`.\n",
+        );
+        for reveal in [false, true] {
+            for content_style in [false, true] {
+                let mut display = Renderer::new(0, 0, 400, 300);
+                display.theme.link_uses_content_style = content_style;
+                display.editor_mut().set_document(doc.clone());
+                display.set_reveal_codes(reveal);
+                // From where the longest word, with its tags, fits on a line.
+                for w in (if reveal { 234 } else { 130 })..600 {
+                    display.resize(0, 0, w, 300);
+                    display.layout(&mut TestRenderContext::new_with_focus());
+                    let right = w - display.theme.padding_horizontal;
+                    let lines = &display.layout_lines;
+                    for (i, line) in lines.iter().enumerate() {
+                        let mut x = display.theme.padding_horizontal;
+                        for run in &line.runs {
+                            assert_eq!(run.x, x, "gap in line {i} at width {w}");
+                            x += run.width;
+                        }
+                        assert!(x <= right, "line {i} too long at width {w}");
+                        let text = line.runs.iter().rfind(|r| r.char_range.0 < r.char_range.1);
+                        assert!(
+                            i + 1 == lines.len()
+                                || text.is_none_or(|r| r.text.ends_with(char::is_whitespace)),
+                            "line {i} breaks a word at width {w}, reveal codes: {reveal}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vertical_moves_get_past_wrapped_raw_units() {
+        let doc = crate::markdown_converter::markdown_to_document(
+            "![A long description that takes a few lines](image.png)\n\nend\n",
+        );
+        let mut display = Renderer::new(0, 0, 200, 300);
+        display.editor_mut().set_document(doc);
+        let mut ctx = TestRenderContext::new_with_focus();
+        display.layout(&mut ctx);
+        assert!(display.layout_lines.len() > 3);
+        display.move_cursor_visual_down(false, &mut ctx);
+        assert_eq!(display.editor().cursor(), DocumentPosition::new(1, 0));
+        display.move_cursor_visual_up(false, &mut ctx);
+        assert_eq!(display.editor().cursor(), DocumentPosition::new(0, 0));
+    }
+
+    /// A paragraph that wraps in a word too long for a line, where a link in it
+    /// ends. Returns the offset of that, too.
+    fn display_wrapped_behind_link(cell_backend: bool, reveal: bool) -> (Renderer, usize) {
+        let doc = crate::markdown_converter::markdown_to_document(
+            "[Unterstützé](https://example.com)ungen are here, on more lines\n",
+        );
+        let edge = "Unterstützé".len();
+        let mut display = Renderer::new(0, 0, 400, 300);
+        display.editor_mut().set_document(doc);
+        display.set_reveal_codes(reveal);
+        for w in 60..400 {
+            display.resize(0, 0, w, 300);
+            let mut ctx = TestRenderContext::new_with_focus();
+            ctx.cell_backend = cell_backend;
+            display.draw(&mut ctx);
+            let lines = &display.layout_lines;
+            let above = lines.iter().position(|l| {
+                l.char_start < edge && l.char_end == edge && l.reveal_tags_at(edge) > 0
+            });
+            let wraps = lines.iter().any(|l| l.char_start == edge);
+            if wraps && lines[0].char_end == edge && (!reveal || above.is_some()) {
+                return (display, edge);
+            }
+        }
+        panic!("no width wrapped the text behind the link");
+    }
+
+    #[test]
+    fn cursor_at_wrap_without_whitespace_is_on_the_next_line() {
+        let (mut display, edge) = display_wrapped_behind_link(true, false);
+        let mut ctx = TestRenderContext::new_with_focus();
+        ctx.cell_backend = true;
+        let (first_y, second_y) = (display.layout_lines[0].y, display.layout_lines[1].y);
+        let base_x = display.layout_lines[1].base_x;
+        let caret = |d: &Renderer, ctx: &mut TestRenderContext| {
+            let (x, y, _) = d.get_cursor_visual_position(ctx).unwrap();
+            (d.editor().cursor().offset, x, y)
+        };
+
+        // In front of the rest of the word, the caret is where that is drawn.
+        let pos = DocumentPosition::new(0, edge);
+        display.editor_mut().set_cursor(pos.clone());
+        assert_eq!(caret(&display, &mut ctx), (edge, base_x, second_y));
+        assert_eq!(display.cursor_column(&mut ctx), Some(1));
+        assert_eq!(display.content_line_metrics().cursor_line_ordinal, Some(1));
+
+        // Home stays, End goes to the end of that line.
+        display.move_cursor_visual_line_start(false, &mut ctx);
+        assert_eq!(caret(&display, &mut ctx).0, edge);
+        display.move_cursor_visual_line_end_precise(false, &mut ctx);
+        assert_eq!(caret(&display, &mut ctx).2, second_y);
+
+        // Up and down go one line each, in the first column…
+        display.editor_mut().set_cursor(pos.clone());
+        display.record_preferred_pos(pos);
+        display.move_cursor_visual_up(false, &mut ctx);
+        assert_eq!(caret(&display, &mut ctx).0, 0);
+        display.move_cursor_visual_down(false, &mut ctx);
+        assert_eq!(caret(&display, &mut ctx), (edge, base_x, second_y));
+
+        // …and from one that is past the end of the line above. End on that line
+        // stays on it, in front of its last character.
+        display.cursor_preferred_line_offset = Some(100);
+        display.move_cursor_visual_up(false, &mut ctx);
+        let last = edge - "é".len();
+        assert_eq!(caret(&display, &mut ctx).0, last);
+        assert_eq!(caret(&display, &mut ctx).2, first_y);
+        display.move_cursor_visual_line_end_precise(false, &mut ctx);
+        assert_eq!(caret(&display, &mut ctx).0, last);
+    }
+
+    #[test]
+    fn reveal_codes_cursor_at_wrap_without_whitespace() {
+        let (mut display, edge) = display_wrapped_behind_link(true, true);
+        let mut ctx = TestRenderContext::new_with_focus();
+        ctx.cell_backend = true;
+        let line = |d: &Renderer| d.current_line_index_for_cursor().unwrap();
+
+        // In front of the closing tag the caret is on its line, behind it on the next.
+        display
+            .editor_mut()
+            .set_cursor(DocumentPosition::new(0, edge));
+        assert_eq!(line(&display), 0);
+        display.editor_mut().move_cursor_right();
+        assert_eq!(display.editor().cursor().offset, edge);
+        assert_eq!(line(&display), 1);
+        let (x, y, _) = display.get_cursor_visual_position(&mut ctx).unwrap();
+        let second = &display.layout_lines[1];
+        assert_eq!((x, y), (second.base_x, second.y));
+
+        // Home and Down reach the start of the next line, and Down gets past it.
+        display.move_cursor_visual_line_start(false, &mut ctx);
+        assert_eq!(line(&display), 1);
+        display.editor_mut().set_cursor(DocumentPosition::new(0, 0));
+        display.record_preferred_pos(DocumentPosition::new(0, 0));
+        display.move_cursor_visual_down(false, &mut ctx);
+        assert_eq!(
+            (display.editor().cursor().offset, line(&display)),
+            (edge, 1)
+        );
+        if display.layout_lines.len() > 2 {
+            display.move_cursor_visual_down(false, &mut ctx);
+            assert_eq!(line(&display), 2);
+        }
     }
 
     #[test]

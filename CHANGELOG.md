@@ -62,6 +62,17 @@ While pre-1.0, the minor version is bumped for breaking changes.
   document into leaves and blocks while the document is unchanged, so a long
   document relayouts about 30% faster as its window is resized. (#15)
 
+### Fixed
+
+- Lines only wrap at whitespace. They used to wrap where the style changes or a link ends,
+  too, so the comma after a link could end up at the start of the next line. Only words
+  that are too long for a line are still broken there.
+- Where such a word is broken, the caret at the break is drawn at the start of the next
+  line, in front of the text it is in front of, and not at the end of the line above. Up,
+  Down, Home and End, and the line and column reported for the caret agree with that, also
+  with reveal codes shown.
+- Down gets past an image or other raw unit that takes several lines.
+
 ## [0.6.1] - 2026-09-05
 
 ### Fixed
