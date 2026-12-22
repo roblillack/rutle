@@ -28,6 +28,9 @@ pub struct Theme {
     pub horizontal_rule_thickness: i32,
 
     pub link_color: u32,
+    /// Text color of raw units: markup without an equivalent in `tdoc`, such as HTML
+    /// tags in a Markdown document. Images use `link_color`.
+    pub raw_color: u32,
     pub link_hover_background: u32,
     pub link_hover_color: u32,
 
@@ -222,6 +225,7 @@ impl Default for Theme {
             horizontal_rule_color: 0xCCCCCCFF,   // Light gray thematic break
             horizontal_rule_thickness: 1,
             link_color: 0x0000EEFF,             // Standard blue link color
+            raw_color: 0x808080FF,              // Gray, it is not part of the text
             link_hover_background: 0xDDDDDDFF,  // Light gray hover background
             link_hover_color: 0x0000AAFF,       // Darker blue link color
             highlight_color: 0xFFFF00FF,        // Yellow highlight color

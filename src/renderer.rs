@@ -573,7 +573,10 @@ fn bolden_inline(content: &[InlineContent]) -> Vec<InlineContent> {
             InlineContent::Text(run) => {
                 let mut style = run.style;
                 style.bold = true;
-                InlineContent::Text(TextRun::new(run.text.clone(), style))
+                InlineContent::Text(TextRun {
+                    style,
+                    ..run.clone()
+                })
             }
             InlineContent::Link { link, content } => InlineContent::Link {
                 link: link.clone(),
@@ -2441,6 +2444,14 @@ impl Renderer {
         }
     }
 
+    /// The color of the raw unit that stands for the given span.
+    fn raw_unit_color(&self, span: &tdoc::Span) -> u32 {
+        match span.style {
+            tdoc::InlineStyle::Link => self.theme.link_color,
+            _ => self.theme.raw_color,
+        }
+    }
+
     fn resolve_link_run_style(&self, base_font: FontSettings) -> ResolvedRunStyle {
         let mut style = self.resolve_text_run_style(base_font, &TextStyle::plain());
         style.font_color = self.theme.link_color;
@@ -2535,26 +2546,48 @@ impl Renderer {
             match item {
                 InlineContent::Text(run) => {
                     pending_empty_line = false;
-                    let style = self.resolve_text_run_style(base_font, &run.style);
-                    layout_styled_text(
-                        ctx,
-                        &mut lines,
-                        &mut line_ranges,
-                        &mut line_wraps,
-                        &mut current_line,
-                        &mut current_x,
-                        &mut current_y,
-                        start_x,
-                        width,
-                        line_height,
-                        break_long_words,
-                        self.theme.wrap_defer_trailing_space,
-                        &run.text,
-                        char_offset,
-                        inline_idx,
-                        block_idx,
-                        style,
-                    );
+                    let mut style = self.resolve_text_run_style(base_font, &run.style);
+                    // Only raw units can have more than one line.
+                    let mut texts = vec![run.text.as_str()];
+                    if let Some(span) = &run.raw {
+                        style.font_color = self.raw_unit_color(span);
+                        texts = run.text.split('\n').collect();
+                    }
+                    let mut line_offset = char_offset;
+                    for (line_idx, text) in texts.into_iter().enumerate() {
+                        if line_idx > 0 {
+                            push_line(
+                                &mut lines,
+                                &mut line_ranges,
+                                &mut line_wraps,
+                                &mut current_line,
+                                line_offset - 1,
+                                false,
+                            );
+                            current_x = start_x;
+                            current_y += line_height;
+                        }
+                        layout_styled_text(
+                            ctx,
+                            &mut lines,
+                            &mut line_ranges,
+                            &mut line_wraps,
+                            &mut current_line,
+                            &mut current_x,
+                            &mut current_y,
+                            start_x,
+                            width,
+                            line_height,
+                            break_long_words,
+                            self.theme.wrap_defer_trailing_space,
+                            text,
+                            line_offset,
+                            inline_idx,
+                            block_idx,
+                            style,
+                        );
+                        line_offset += text.len() + 1;
+                    }
                     char_offset += run.text.len();
                 }
                 InlineContent::Link {
@@ -2575,7 +2608,12 @@ impl Renderer {
                                 }
                                 _ => self.resolve_text_run_style(base_font, &TextStyle::plain()),
                             };
-                            style.font_color = self.theme.link_color;
+                            style.font_color = match inner {
+                                InlineContent::Text(TextRun {
+                                    raw: Some(span), ..
+                                }) => self.raw_unit_color(span),
+                                _ => self.theme.link_color,
+                            };
                             style.underline = true;
                             // Reveal codes: show the inner runs' style tags nested
                             // inside the link's `[Link>`…`<Link]`. The reconciler

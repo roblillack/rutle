@@ -10,6 +10,21 @@ While pre-1.0, the minor version is bumped for breaking changes.
 
 ## [Unreleased] - ReleaseDate
 
+### Added
+
+- Markup that `tdoc` has no equivalent for survives editing. Images, HTML tags,
+  comments, footnote references and blocks of HTML in Markdown documents are *raw
+  units* now: the caret steps over them, and they can be selected, styled and
+  deleted, but only as a whole. Typing next to a block of HTML starts a new
+  paragraph. Images are drawn in the color of links, everything else in
+  `Theme::raw_color`.
+
+### Changed
+
+- **Breaking:** `TextRun` gained the field `raw`, and `Theme` the field
+  `raw_color`.
+- **Breaking:** images in Markdown documents are no longer links in the editor.
+
 ## [0.6.1] - 2026-09-05
 
 ### Fixed

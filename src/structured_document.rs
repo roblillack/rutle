@@ -8,6 +8,7 @@
 
 use std::borrow::Cow;
 use std::cmp::min;
+use tdoc::inline::{InlineStyle, Span};
 
 /// Text styling (semantic, not syntactic)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -47,11 +48,51 @@ impl TextStyle {
     }
 }
 
+/// The text that stands for a span with a source, or `None` for all others. It is
+/// never empty, because there would be no way to select or delete the unit then:
+/// comments, which don't have any text, show their source instead.
+pub(crate) fn raw_unit_text(span: &Span) -> Option<String> {
+    fn collect(span: &Span, out: &mut String) {
+        out.push_str(&span.text);
+        for child in &span.children {
+            collect(child, out);
+        }
+    }
+
+    let raw = span.raw.as_ref()?;
+    let mut text = String::new();
+    collect(span, &mut text);
+    if text.is_empty() {
+        text = raw.text.replace('\n', " ");
+    }
+    (!text.is_empty()).then_some(text)
+}
+
+/// Whether the content is a single block of raw markup, such as an HTML table in a
+/// Markdown document. Unlike an inline element, this can't share a paragraph with
+/// anything else.
+pub(crate) fn is_raw_block(content: &[InlineContent]) -> bool {
+    let [
+        InlineContent::Text(TextRun {
+            raw: Some(span), ..
+        }),
+    ] = content
+    else {
+        return false;
+    };
+    span.style == InlineStyle::None && !span.children.is_empty()
+}
+
 /// A run of styled text (a contiguous piece of text with uniform styling)
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextRun {
     pub text: String,
     pub style: TextStyle,
+    /// Set if the run is a *raw unit*: it stands for markup that `tdoc` has no
+    /// equivalent for, such as an image or an HTML tag in a Markdown document (see
+    /// [`Span::raw`]). `text` is only what that looks like. The unit can be
+    /// selected, styled, moved and deleted, but only as a whole.
+    pub raw: Option<Box<Span>>,
 }
 
 impl TextRun {
@@ -59,7 +100,17 @@ impl TextRun {
         TextRun {
             text: text.into(),
             style,
+            raw: None,
         }
+    }
+
+    /// A raw unit for a span that has a source, or `None` for all others.
+    pub fn from_raw_span(span: &Span, style: TextStyle) -> Option<Self> {
+        Some(TextRun {
+            text: raw_unit_text(span)?,
+            style,
+            raw: Some(Box::new(span.clone())),
+        })
     }
 
     pub fn plain(text: impl Into<String>) -> Self {
@@ -74,9 +125,24 @@ impl TextRun {
         self.text.is_empty()
     }
 
+    /// Whether the text of `next` can be appended to this run.
+    pub(crate) fn can_absorb(&self, next: &TextRun) -> bool {
+        self.style == next.style && self.raw.is_none() && next.raw.is_none()
+    }
+
     /// Split this text run at the given character offset
     /// Returns (left_run, right_run)
+    ///
+    /// A raw unit can't be split. It ends up on the left, unless `offset` is 0.
     pub fn split_at(&self, offset: usize) -> (TextRun, TextRun) {
+        if self.raw.is_some() {
+            let empty = TextRun::new("", self.style);
+            return if offset == 0 {
+                (empty, self.clone())
+            } else {
+                (self.clone(), empty)
+            };
+        }
         let (left, right) = self.text.split_at(offset);
         (
             TextRun::new(left, self.style),
@@ -298,6 +364,8 @@ impl Block {
 
                 // Overlap exists
                 match &mut item {
+                    // A raw unit can only be deleted as a whole.
+                    InlineContent::Text(run) if run.raw.is_some() => {}
                     InlineContent::Text(run) => {
                         let local_start = start.saturating_sub(pos);
                         let local_end = min(len, end.saturating_sub(pos));
@@ -468,7 +536,7 @@ impl Block {
                         continue;
                     }
                     match normalized.last_mut() {
-                        Some(InlineContent::Text(prev_run)) if prev_run.style == run.style => {
+                        Some(InlineContent::Text(prev_run)) if prev_run.can_absorb(&run) => {
                             prev_run.text.push_str(&run.text);
                         }
                         _ => normalized.push(InlineContent::Text(run)),
