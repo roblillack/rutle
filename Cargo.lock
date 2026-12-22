@@ -340,8 +340,7 @@ dependencies = [
 [[package]]
 name = "tdoc"
 version = "0.13.0-beta.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a3a737da8200c1e3b26045103d6441f8c6c78d184e1db40a8f0331b437c81b0"
+source = "git+https://github.com/roblillack/tdoc?branch=heading-levels-and-code-languages#81506056b9fd01b7ad7b75b0a57571ded86465b3"
 dependencies = [
  "html-escape",
  "indexmap",

@@ -194,7 +194,7 @@ pub struct Theme {
     /// Use classic-Pure block spacing: instead of each block adding its own
     /// trailing space (the additive GUI model), the gap before a block is
     /// `max(1, previous block's bottom margin, this block's top margin)` with
-    /// heading margins H1=(3,3) H2=(3,2) H3=(2,1) and every other block (0,0).
+    /// heading margins H1=(3,3) H2=(3,2) H3 to H6=(2,1) and every other block (0,0).
     /// Off by default so the GUI keeps its additive pixel spacing. A cell
     /// backend turns this on and zeroes the per-block spacing fields so the two
     /// models don't both apply.
@@ -203,6 +203,9 @@ pub struct Theme {
     pub header_level_1: FontSettings,
     pub header_level_2: FontSettings,
     pub header_level_3: FontSettings,
+    pub header_level_4: FontSettings,
+    pub header_level_5: FontSettings,
+    pub header_level_6: FontSettings,
     pub plain_text: FontSettings,
     pub quote_text: FontSettings,
     pub code_text: FontSettings,
@@ -294,6 +297,27 @@ impl Default for Theme {
                 font_type: FontType::Heading,
                 font_style: FontStyle::Bold,
                 font_size: 18,
+                font_color: 0x000000FF,
+                background_color: None,
+            },
+            header_level_4: FontSettings {
+                font_type: FontType::Heading,
+                font_style: FontStyle::Bold,
+                font_size: 16,
+                font_color: 0x000000FF,
+                background_color: None,
+            },
+            header_level_5: FontSettings {
+                font_type: FontType::Heading,
+                font_style: FontStyle::Bold,
+                font_size: 14,
+                font_color: 0x000000FF,
+                background_color: None,
+            },
+            header_level_6: FontSettings {
+                font_type: FontType::Heading,
+                font_style: FontStyle::Bold,
+                font_size: 12,
                 font_color: 0x000000FF,
                 background_color: None,
             },

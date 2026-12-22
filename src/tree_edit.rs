@@ -113,11 +113,14 @@ fn same_kind_paragraph(like: &Paragraph, runs: &[InlineContent]) -> Paragraph {
         return Paragraph::new_text().with_content(spans);
     }
     match like {
-        Paragraph::Header1 { .. } => Paragraph::new_header1().with_content(spans),
-        Paragraph::Header2 { .. } => Paragraph::new_header2().with_content(spans),
-        Paragraph::Header3 { .. } => Paragraph::new_header3().with_content(spans),
-        Paragraph::CodeBlock { .. } => Paragraph::new_code_block().with_content(spans),
-        _ => Paragraph::new_text().with_content(spans),
+        Paragraph::CodeBlock { language, .. } => Paragraph::new_code_block()
+            .with_language(language.as_deref())
+            .with_content(spans),
+        _ => match like.heading_level() {
+            Some(level) => Paragraph::new_header(level),
+            None => Paragraph::new_text(),
+        }
+        .with_content(spans),
     }
 }
 
@@ -135,6 +138,9 @@ fn split_runs(
 /// Replace the leaf paragraph at `path` with `make(spans)`, preserving its inline spans
 /// and its position in the tree (in-place variant change, e.g. Text → Header). Returns
 /// `false` for checklist items / invalid paths.
+///
+/// A code block that stays one keeps its language, unless `make` gives it a new one. Use
+/// [`set_code_language`] to remove it.
 pub fn replace_leaf_variant(
     doc: &mut Document,
     path: &TreePath,
@@ -146,7 +152,23 @@ pub fn replace_leaf_variant(
     };
     match node_at_mut(doc, path) {
         Some(NodeMut::Para(p)) => {
-            *p = make(spans);
+            let mut new = make(spans);
+            if matches!(new, Paragraph::CodeBlock { .. }) && new.language().is_none() {
+                new = new.with_language(p.language());
+            }
+            *p = new;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Set the language of the code block at `path`, or remove it. Returns `false` if there is
+/// none.
+pub fn set_code_language(doc: &mut Document, path: &TreePath, new: Option<&str>) -> bool {
+    match node_at_mut(doc, path) {
+        Some(NodeMut::Para(p @ Paragraph::CodeBlock { .. })) => {
+            *p = p.clone().with_language(new);
             true
         }
         _ => false,
@@ -629,7 +651,10 @@ fn term_spans_of(p: &Paragraph) -> Option<Vec<Span>> {
         | Paragraph::Header1 { content }
         | Paragraph::Header2 { content }
         | Paragraph::Header3 { content }
-        | Paragraph::CodeBlock { content } => Some(content.clone()),
+        | Paragraph::Header4 { content }
+        | Paragraph::Header5 { content }
+        | Paragraph::Header6 { content }
+        | Paragraph::CodeBlock { content, .. } => Some(content.clone()),
         _ => None,
     }
 }
@@ -1192,7 +1217,12 @@ pub fn paragraphs_into_definition_list(paragraphs: Vec<Paragraph>) -> Paragraph 
             | Paragraph::Header1 { content }
             | Paragraph::Header2 { content }
             | Paragraph::Header3 { content }
-            | Paragraph::CodeBlock { content } => DefinitionItem::new().with_terms(vec![content]),
+            | Paragraph::Header4 { content }
+            | Paragraph::Header5 { content }
+            | Paragraph::Header6 { content }
+            | Paragraph::CodeBlock { content, .. } => {
+                DefinitionItem::new().with_terms(vec![content])
+            }
             other => DefinitionItem::new().with_definition(vec![other]),
         })
         .collect();

@@ -26,7 +26,7 @@ include = [
 ]
 
 [dependencies]
-tdoc = { version = "0.13.0-beta.1", default-features = false, features = ["markdown"] }
+tdoc = { git = "https://github.com/roblillack/tdoc", branch = "heading-levels-and-code-languages", default-features = false, features = ["markdown"] }
 unicode-segmentation = "1.10"
 
 [dev-dependencies]

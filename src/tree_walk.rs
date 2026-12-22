@@ -23,7 +23,9 @@ use super::tree_path::{DocumentPosition, PathSegment, TreePath};
 pub enum ParaKind {
     Paragraph,
     Heading(u8),
-    CodeBlock,
+    CodeBlock {
+        language: Option<String>,
+    },
     /// A read-only table leaf; carries no editable spans.
     Table,
     /// A horizontal rule / thematic break; carries no spans at all.
@@ -103,7 +105,12 @@ fn walk_para(
         Paragraph::Header1 { .. } => leaf(ParaKind::Heading(1)),
         Paragraph::Header2 { .. } => leaf(ParaKind::Heading(2)),
         Paragraph::Header3 { .. } => leaf(ParaKind::Heading(3)),
-        Paragraph::CodeBlock { .. } => leaf(ParaKind::CodeBlock),
+        Paragraph::Header4 { .. } => leaf(ParaKind::Heading(4)),
+        Paragraph::Header5 { .. } => leaf(ParaKind::Heading(5)),
+        Paragraph::Header6 { .. } => leaf(ParaKind::Heading(6)),
+        Paragraph::CodeBlock { language, .. } => leaf(ParaKind::CodeBlock {
+            language: language.clone(),
+        }),
         Paragraph::Table { .. } => leaf(ParaKind::Table),
         Paragraph::HorizontalRule => leaf(ParaKind::HorizontalRule),
         Paragraph::Quote { children } => {
@@ -396,7 +403,10 @@ pub fn leaf_spans_mut<'a>(doc: &'a mut Document, path: &TreePath) -> Option<&'a 
             | Paragraph::Header1 { content }
             | Paragraph::Header2 { content }
             | Paragraph::Header3 { content }
-            | Paragraph::CodeBlock { content } => Some(content),
+            | Paragraph::Header4 { content }
+            | Paragraph::Header5 { content }
+            | Paragraph::Header6 { content }
+            | Paragraph::CodeBlock { content, .. } => Some(content),
             _ => None,
         },
         Cur::Check(item) => Some(&mut item.content),
@@ -433,6 +443,14 @@ pub fn prev_leaf_path(doc: &Document, path: &TreePath) -> Option<TreePath> {
 /// Number of leaves in the document (the path-model analogue of block count).
 pub fn leaf_count(doc: &Document) -> usize {
     enumerate_leaves(doc).len()
+}
+
+/// The language of the code block at `path`, if there is one and it has any.
+pub fn code_language<'a>(doc: &'a Document, path: &TreePath) -> Option<&'a str> {
+    match resolve(doc, path)? {
+        LeafRef::Para(p) => p.language(),
+        _ => None,
+    }
 }
 
 /// The leaf's inline content as flat runs (empty for tables / invalid paths).
@@ -479,7 +497,9 @@ pub fn leaf_block_type(doc: &Document, info: &LeafInfo) -> BlockType {
             }
         }
         ParaKind::Heading(level) => BlockType::Heading { level: *level },
-        ParaKind::CodeBlock => BlockType::CodeBlock { language: None },
+        ParaKind::CodeBlock { language } => BlockType::CodeBlock {
+            language: language.clone(),
+        },
         ParaKind::Table => BlockType::Table {
             rows: table_rows_at(doc, &info.path),
         },
@@ -537,7 +557,12 @@ fn para_intrinsic_block_type(doc: &Document, path: &TreePath, p: &Paragraph) -> 
         Paragraph::Header1 { .. } => BlockType::Heading { level: 1 },
         Paragraph::Header2 { .. } => BlockType::Heading { level: 2 },
         Paragraph::Header3 { .. } => BlockType::Heading { level: 3 },
-        Paragraph::CodeBlock { .. } => BlockType::CodeBlock { language: None },
+        Paragraph::Header4 { .. } => BlockType::Heading { level: 4 },
+        Paragraph::Header5 { .. } => BlockType::Heading { level: 5 },
+        Paragraph::Header6 { .. } => BlockType::Heading { level: 6 },
+        Paragraph::CodeBlock { language, .. } => BlockType::CodeBlock {
+            language: language.clone(),
+        },
         Paragraph::Table { .. } => BlockType::Table {
             rows: table_rows_at(doc, path),
         },
