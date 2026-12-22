@@ -53,4 +53,4 @@ pre-release-replacements = [
 
 # Until there is a release of tdoc with https://github.com/roblillack/tdoc/pull/70.
 [patch.crates-io]
-tdoc = { git = "https://github.com/roblillack/tdoc", rev = "8f4b5e85332e94e7ec120ff21fc3ea959c31c689" }
+tdoc = { git = "https://github.com/roblillack/tdoc", rev = "bcf98f7949801da5e7bb3dea89d1bff70a2ec887" }

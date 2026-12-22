@@ -17,11 +17,10 @@ pub struct Theme {
     pub quote_bar_color: u32,
     pub quote_bar_width: u32,
 
-    /// Background colors of alerts: quotes starting with `[!NOTE]`, `[!TIP]`,
-    /// `[!IMPORTANT]`, `[!WARNING]`, and `[!CAUTION]`, in this order. All others look
-    /// like notes. With these set, alerts have no bar, and are indented by
-    /// `quote_indent` on the right, too. `None`, the default, draws them as quotes.
-    pub alert_backgrounds: Option<[u32; 5]>,
+    /// Colors of the bars of alerts: notes, tips, important notes, warnings, and
+    /// cautions, in this order. All others look like notes. With these set, alerts have
+    /// a title that the caret can't get to. `None`, the default, draws them as quotes.
+    pub alert_colors: Option<[u32; 5]>,
 
     pub table_border_color: u32,
     pub table_header_background: u32,
@@ -232,7 +231,7 @@ impl Default for Theme {
             cursor_color: 0x000000FF,     // Black cursor
             quote_bar_color: 0xCCCCCCFF,  // Light gray quote bar
             quote_bar_width: 4,           // Width of the quote bar
-            alert_backgrounds: None,
+            alert_colors: None,
             table_border_color: 0xBBBBBBFF, // Gray table grid lines
             table_header_background: 0xEEEEE5FF, // Subtle header row fill
             horizontal_rule_color: 0xCCCCCCFF, // Light gray thematic break

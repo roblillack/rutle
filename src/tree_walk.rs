@@ -113,7 +113,7 @@ fn walk_para(
         }),
         Paragraph::Table { .. } => leaf(ParaKind::Table),
         Paragraph::HorizontalRule => leaf(ParaKind::HorizontalRule),
-        Paragraph::Quote { children, .. } => {
+        Paragraph::Quote { children } | Paragraph::Alert { children, .. } => {
             for (c, child) in children.iter().enumerate() {
                 walk_para(
                     child,
@@ -307,9 +307,10 @@ fn resolve<'a>(doc: &'a Document, path: &TreePath) -> Option<LeafRef<'a>> {
     let mut cur = Cur::Para(doc.paragraphs.get(*i)?);
     for seg in segs {
         cur = match (cur, seg) {
-            (Cur::Para(Paragraph::Quote { children, .. }), PathSegment::QuoteChild(c)) => {
-                Cur::Para(children.get(*c)?)
-            }
+            (
+                Cur::Para(Paragraph::Quote { children } | Paragraph::Alert { children, .. }),
+                PathSegment::QuoteChild(c),
+            ) => Cur::Para(children.get(*c)?),
             (
                 Cur::Para(
                     Paragraph::OrderedList { entries } | Paragraph::UnorderedList { entries },
@@ -370,9 +371,10 @@ pub fn leaf_spans_mut<'a>(doc: &'a mut Document, path: &TreePath) -> Option<&'a 
     let mut cur = Cur::Para(doc.paragraphs.get_mut(*i)?);
     for seg in segs {
         cur = match (cur, seg) {
-            (Cur::Para(Paragraph::Quote { children, .. }), PathSegment::QuoteChild(c)) => {
-                Cur::Para(children.get_mut(*c)?)
-            }
+            (
+                Cur::Para(Paragraph::Quote { children } | Paragraph::Alert { children, .. }),
+                PathSegment::QuoteChild(c),
+            ) => Cur::Para(children.get_mut(*c)?),
             (
                 Cur::Para(
                     Paragraph::OrderedList { entries } | Paragraph::UnorderedList { entries },
@@ -595,9 +597,16 @@ fn analyze_path(doc: &Document, path: &TreePath) -> Option<(Vec<Frame>, BlockTyp
     let mut def_depth = 0usize;
     for seg in segs {
         cur = match (cur, seg) {
-            (Cur::Para(Paragraph::Quote { children, .. }), PathSegment::QuoteChild(c)) => {
+            (
+                Cur::Para(paragraph @ (Paragraph::Quote { .. } | Paragraph::Alert { .. })),
+                PathSegment::QuoteChild(c),
+            ) => {
+                let children = paragraph.children();
                 frames.push(Frame {
-                    block: BlockType::BlockQuote,
+                    block: match paragraph.alert() {
+                        Some(kind) => BlockType::Alert { kind: kind.clone() },
+                        None => BlockType::BlockQuote,
+                    },
                     para_count: children.len(),
                     collapsible: true,
                 });
@@ -731,6 +740,9 @@ pub fn block_breadcrumb(doc: &Document, path: &TreePath) -> Vec<BlockType> {
 pub fn container_block_at(doc: &Document, path: &TreePath) -> Option<BlockType> {
     match resolve(doc, path)? {
         LeafRef::Para(Paragraph::Quote { .. }) => Some(BlockType::BlockQuote),
+        LeafRef::Para(Paragraph::Alert { kind, .. }) => {
+            Some(BlockType::Alert { kind: kind.clone() })
+        }
         LeafRef::Para(Paragraph::OrderedList { .. }) => Some(list_item_block(true, None)),
         LeafRef::Para(Paragraph::UnorderedList { .. }) => Some(list_item_block(false, None)),
         LeafRef::Para(Paragraph::Checklist { .. }) => Some(list_item_block(false, Some(false))),

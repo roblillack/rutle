@@ -340,7 +340,7 @@ dependencies = [
 [[package]]
 name = "tdoc"
 version = "0.13.0-beta.2"
-source = "git+https://github.com/roblillack/tdoc?rev=8f4b5e85332e94e7ec120ff21fc3ea959c31c689#8f4b5e85332e94e7ec120ff21fc3ea959c31c689"
+source = "git+https://github.com/roblillack/tdoc?rev=bcf98f7949801da5e7bb3dea89d1bff70a2ec887#bcf98f7949801da5e7bb3dea89d1bff70a2ec887"
 dependencies = [
  "html-escape",
  "indexmap",

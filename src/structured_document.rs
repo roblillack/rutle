@@ -8,6 +8,7 @@
 
 use std::borrow::Cow;
 use std::cmp::min;
+use tdoc::AlertKind;
 use tdoc::inline::{InlineStyle, Span};
 
 /// Text styling (semantic, not syntactic)
@@ -243,6 +244,10 @@ pub enum BlockType {
         language: Option<String>,
     },
     BlockQuote,
+    /// An alert, such as a note. The text in one is laid out like that of a quote.
+    Alert {
+        kind: AlertKind,
+    },
     ListItem {
         ordered: bool,
         /// 1-based ordinal for ordered lists, derived from tree position.

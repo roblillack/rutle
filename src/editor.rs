@@ -25,7 +25,7 @@ use super::tree_walk::{self, LeafInfo};
 use std::time::{Duration, Instant};
 use tdoc::Document;
 use tdoc::inline::{InlineStyle, Span};
-use tdoc::paragraph::{ChecklistItem, Paragraph};
+use tdoc::paragraph::{AlertKind, ChecklistItem, Paragraph};
 
 /// Inline-style labels active at byte `offset` within a leaf's flat runs, outermost
 /// first. At a run boundary `affinity` selects which side is read: `Left` inherits the
@@ -2141,6 +2141,10 @@ impl Editor {
         {
             return self.toggle_quote_over_range(s, e);
         }
+        // An alert turns into a quote.
+        if self.cursor_alert().is_some() {
+            return self.set_alert(None);
+        }
         // In a quote already → toggle it off, at whatever depth the caret sits: a list or a
         // definition inside a quote is still inside it, and "Quote" there means "not quoted"
         // rather than "quoted twice". Otherwise convert the cursor's block to a quote
@@ -2154,7 +2158,30 @@ impl Editor {
         }
     }
 
-    /// The path of the innermost quote the cursor sits in, or `None` outside one. A quote holds
+    /// The kind of the alert the cursor is in. `None` if there is a quote inside it that the
+    /// cursor is in.
+    pub fn cursor_alert(&self) -> Option<&AlertKind> {
+        tree_edit::para_at(&self.tdoc, &self.cursor_quote_path()?)?.alert()
+    }
+
+    /// Change the kind of the alert the cursor is in, or turn it into a quote. A quote
+    /// becomes an alert, and everything else that is selected is put in one.
+    pub fn set_alert(&mut self, kind: Option<AlertKind>) -> EditResult {
+        if self.cursor_quote_path().is_none() {
+            if kind.is_none() {
+                return Ok(());
+            }
+            self.wrap_selection(tree_edit::ContainerKind::Quote)?;
+        }
+        if let Some(path) = self.cursor_quote_path()
+            && tree_edit::set_alert(&mut self.tdoc, &path, kind)
+        {
+            self.trigger_paragraph_change();
+        }
+        Ok(())
+    }
+
+    /// The path of the innermost quote or alert the cursor sits in, or `None` outside one. It holds
     /// paragraphs of any kind, so the caret can sit several levels below the quote it is in.
     fn cursor_quote_path(&self) -> Option<TreePath> {
         let segs = self.cursor.path.segments();
@@ -2265,6 +2292,9 @@ impl Editor {
         {
             return self.toggle_definition_list();
         }
+        if let BlockType::Alert { kind } = block_type {
+            return self.set_alert(Some(kind));
+        }
         let path = self.cursor.path.clone();
         // Retyping a leaf of a definition list takes it out of the list first: a term's whole
         // item stops being one, a definition's content moves below the list. See
@@ -2296,6 +2326,7 @@ impl Editor {
                 self.apply_variant_over_selection(|s| code_block(language.as_deref(), s))
             }
             BlockType::BlockQuote => self.toggle_quote(),
+            BlockType::Alert { .. } => unreachable!("handled above"),
             BlockType::ListItem {
                 ordered, checkbox, ..
             } => self.toggle_list_kind(ordered, checkbox.is_some()),
@@ -2408,13 +2439,14 @@ impl Editor {
                     _ => Ok(()),
                 }
             }
+            BlockType::Alert { kind } => self.set_alert(Some(kind)),
             // Quote target. A quote is a single unit, so a collapsed quote is already
             // done. A list/checklist *item*, however, is one of several siblings — convert
             // only that item: lift it out of the list (splitting the list around it) and
             // wrap it in a quote, leaving its siblings as list items.
             BlockType::BlockQuote => {
                 if is_quote {
-                    Ok(())
+                    self.set_alert(None)
                 } else if self.delist_cursor_item() {
                     // The delisted paragraph becomes a quote in the item's slot (its
                     // siblings stay in the list; a nested item stays inside its parent).
@@ -3032,7 +3064,9 @@ impl Editor {
         };
         let (i, c) = (*i, *c);
         let offset = self.cursor.offset;
-        let Some(Paragraph::Quote { children, .. }) = self.tdoc.paragraphs.get(i).cloned() else {
+        let Some(Paragraph::Quote { children } | Paragraph::Alert { children, .. }) =
+            self.tdoc.paragraphs.get(i).cloned()
+        else {
             return Ok(());
         };
         self.tdoc.paragraphs.remove(i);

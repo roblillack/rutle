@@ -1,4 +1,4 @@
-//! Alerts are quotes that have a kind, which isn't a part of the text.
+//! Alerts have a kind, which isn't a part of the text.
 
 use rutle::editor::UndoKind;
 use rutle::structured_document::BlockType;
@@ -6,6 +6,7 @@ use rutle::tree_path::{DocumentPosition, TreePath};
 use rutle::{Editor, tree_walk};
 use std::io::Cursor;
 use std::time::Instant;
+use tdoc::AlertKind;
 
 fn open(source: &str) -> Editor {
     Editor::with_tdoc(tdoc::markdown::parse(Cursor::new(source)).unwrap())
@@ -45,11 +46,20 @@ fn alerts_with_a_single_paragraph_are_like_quotes() {
     let source = "> [!NOTE]\n> text\n";
     assert_eq!(
         open(source).cursor_block_breadcrumb(),
-        [BlockType::BlockQuote]
+        [BlockType::Alert {
+            kind: AlertKind::Note
+        }]
     );
     for (block_type, expected) in [
         (BlockType::Paragraph, "text\n"),
         (BlockType::Heading { level: 2 }, "## text\n"),
+        (BlockType::BlockQuote, "> text\n"),
+        (
+            BlockType::Alert {
+                kind: AlertKind::Tip,
+            },
+            "> [!TIP]\n> text\n",
+        ),
     ] {
         let mut editor = open(source);
         editor.set_block_type(block_type).unwrap();
@@ -72,7 +82,7 @@ fn edits_keep_the_kind_of_an_alert() {
             backspace,
             "ab\n\n> [!NOTE]\n> c\n",
         ),
-        ("> [!NOTE]\n> b\n>\n> c\n", "c", unquote, "b\n\nc\n"),
+        ("> [!NOTE]\n> b\n>\n> c\n", "c", unquote, "> b\n> \n> c\n"),
         ("> [!NOTE]\n> b\n>\n> c\n", "b", up, "b\n\n> [!NOTE]\n> c\n"),
         (
             "> [!NOTE]\n> b\n>\n> c\n",
@@ -152,4 +162,21 @@ fn there_is_a_place_for_the_caret_in_an_empty_alert() {
         save(&mut editor),
         "a\n\n- > [!NOTE]\n  > x\n\n> [!TIP]\n> y\n"
     );
+}
+
+#[test]
+fn everything_can_become_an_alert() {
+    for (source, at, expected) in [
+        ("a\n", "a", "> [!TIP]\n> a\n"),
+        ("# a\n", "a", "> [!TIP]\n> # a\n"),
+        ("> - a\n> - b\n", "b", "> [!TIP]\n> - a\n> - b\n"),
+        ("> [!NOTE]\n> > a\n", "a", "> [!NOTE]\n> > [!TIP]\n> > a\n"),
+        ("- a\n- b\n", "b", "> [!TIP]\n> - a\n> - b\n"),
+    ] {
+        let mut editor = open(source);
+        put_cursor(&mut editor, at);
+        editor.set_alert(Some(AlertKind::Tip)).unwrap();
+        assert_eq!(editor.cursor_alert(), Some(&AlertKind::Tip));
+        assert_eq!(save(&mut editor), expected, "{source:?}");
+    }
 }
