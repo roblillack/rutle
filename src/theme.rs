@@ -105,6 +105,9 @@ pub struct Theme {
     pub table_cell_padding_h: i32,
     pub table_cell_padding_v: i32,
 
+    /// Trailing space below a table.
+    pub table_spacing: i32,
+
     /// Whether underline/strikethrough are drawn as separate lines (pixel
     /// backends) or folded into the glyph attributes by the backend (cell
     /// backends set this `false` so decorations don't land on the wrong row).
@@ -264,6 +267,7 @@ impl Default for Theme {
             definition_term_spacing: 2,
             table_cell_padding_h: 6,
             table_cell_padding_v: 3,
+            table_spacing: 10,
             text_decoration_lines: true,
             center_level1_headings: false,
             code_block_indent: 10,

@@ -1356,7 +1356,7 @@ impl Renderer {
         // widths need `ctx`) are resolvable; `draw()` only reads them.
         let mut leaf_bars = Vec::with_capacity(blocks.len());
         for block_idx in 0..blocks.len() {
-            leaf_bars.push(self.quote_bar_positions(&blocks, &leaves, block_idx, ctx));
+            leaf_bars.push(self.quote_bar_positions(&leaves, block_idx, ctx));
         }
 
         self.layout_leaves = leaves;
@@ -1859,17 +1859,10 @@ impl Renderer {
     /// Walks siblings at the same list level, skipping continuation paragraphs and nested
     /// content (which would otherwise break a naive contiguous-block run) and stopping at
     /// the list's boundary (a shallower level or a different list at the same level).
-    fn ordered_run_max_number(
-        &self,
-        blocks: &[Block],
-        leaves: &[tree_walk::LeafInfo],
-        idx: usize,
-    ) -> u64 {
+    fn ordered_run_max_number(&self, leaves: &[tree_walk::LeafInfo], idx: usize) -> u64 {
         let level = leaves[idx].list_levels;
-        let mut max_num = match blocks[idx].block_type {
-            BlockType::ListItem { number, .. } => number.unwrap_or(1),
-            _ => 1,
-        };
+        let number = |marker: &tree_walk::ListMarker| marker.ordinal.unwrap_or(1);
+        let mut max_num = leaves[idx].marker.as_ref().map_or(1, number);
         let visit = |j: usize, max_num: &mut u64| -> bool {
             let lj = leaves[j].list_levels;
             if lj < level {
@@ -1878,20 +1871,16 @@ impl Renderer {
             if lj > level {
                 return true; // nested content → skip, keep scanning
             }
-            match blocks[j].block_type {
-                BlockType::ListItem {
-                    ordered: true,
-                    number,
-                    ..
-                } => {
-                    *max_num = (*max_num).max(number.unwrap_or(1));
+            match &leaves[j].marker {
+                Some(marker) if marker.ordered => {
+                    *max_num = (*max_num).max(number(marker));
                     true
                 }
-                BlockType::ListItem { .. } => false, // a different list at this level → stop
-                _ => true,                           // same-level continuation → skip
+                Some(_) => false, // a different list at this level → stop
+                None => true,     // same-level continuation → skip
             }
         };
-        for j in (idx + 1)..blocks.len() {
+        for j in (idx + 1)..leaves.len() {
             if !visit(j, &mut max_num) {
                 break;
             }
@@ -1908,16 +1897,13 @@ impl Renderer {
     /// ordered list, or a checkbox), used to align both the marker and the item's content.
     fn list_marker_pad_width(
         &self,
-        blocks: &[Block],
         leaves: &[tree_walk::LeafInfo],
         idx: usize,
         ctx: &mut dyn RenderContext,
     ) -> i32 {
         let pf = self.theme.plain_text;
-        match blocks[idx].block_type {
-            BlockType::ListItem {
-                checkbox: Some(_), ..
-            } => {
+        match &leaves[idx].marker {
+            Some(marker) if marker.checkbox.is_some() => {
                 if self.theme.checkbox_text {
                     ctx.text_width("[ ] ", pf.font_type, pf.font_style, pf.font_size) as i32
                 } else {
@@ -1933,8 +1919,8 @@ impl Renderer {
                     box_size + space
                 }
             }
-            BlockType::ListItem { ordered: true, .. } => {
-                let max_num = self.ordered_run_max_number(blocks, leaves, idx);
+            Some(marker) if marker.ordered => {
+                let max_num = self.ordered_run_max_number(leaves, idx);
                 ctx.text_width(
                     &format!("{}. ", max_num),
                     pf.font_type,
@@ -1951,7 +1937,6 @@ impl Renderer {
     /// back to a bullet width if no governing item is found.
     fn governing_marker_pad_width(
         &self,
-        blocks: &[Block],
         leaves: &[tree_walk::LeafInfo],
         block_idx: usize,
         ctx: &mut dyn RenderContext,
@@ -1965,8 +1950,8 @@ impl Renderer {
             if lj > level {
                 continue; // nested content → skip past it
             }
-            if matches!(blocks[j].block_type, BlockType::ListItem { .. }) {
-                return self.list_marker_pad_width(blocks, leaves, j, ctx);
+            if leaves[j].marker.is_some() {
+                return self.list_marker_pad_width(leaves, j, ctx);
             }
         }
         let pf = self.theme.plain_text;
@@ -1986,7 +1971,6 @@ impl Renderer {
     /// innermost bar lands exactly one `quote_indent` left of the leaf's text.
     fn quote_bar_positions(
         &self,
-        blocks: &[Block],
         leaves: &[tree_walk::LeafInfo],
         block_idx: usize,
         ctx: &mut dyn RenderContext,
@@ -1998,7 +1982,7 @@ impl Renderer {
         let pf = self.theme.plain_text;
         let font = pf.font_size as i32;
         let step = font.max(self.theme.list_indent);
-        let marker_w = self.governing_marker_pad_width(blocks, leaves, block_idx, ctx);
+        let marker_w = self.governing_marker_pad_width(leaves, block_idx, ctx);
         // Indent contributed by `l` enclosing list levels, matching `interior_x`.
         let list_part = |l: i32| {
             if l <= 0 {
@@ -2088,6 +2072,7 @@ impl Renderer {
         let quote_indent = quote_depth as i32 * self.theme.quote_indent;
         let definition_indent = definition_depth as i32 * self.theme.definition_indent;
         let start_x = self.theme.padding_horizontal + quote_indent + definition_indent;
+        let full_width = width;
         let width = width - quote_indent - definition_indent;
         let default_line_height = self.theme.line_height;
 
@@ -2102,7 +2087,7 @@ impl Renderer {
             // (font_size == 0) still indents nested levels while the GUI keeps its
             // one-em-per-level pixel metrics.
             let step = (pf.font_size as i32).max(self.theme.list_indent);
-            let marker_w = self.governing_marker_pad_width(blocks, leaves, block_idx, ctx);
+            let marker_w = self.governing_marker_pad_width(leaves, block_idx, ctx);
             start_x + pf.font_size as i32 + step * (list_levels as i32 - 1) + marker_w
         } else {
             start_x
@@ -2335,7 +2320,7 @@ impl Renderer {
                     // Pad all items to the width of the list's largest number so their text
                     // aligns; the run spans the whole list, skipping continuation paragraphs
                     // and nested content that would otherwise split a naive block run.
-                    let max_num = self.ordered_run_max_number(blocks, leaves, block_idx);
+                    let max_num = self.ordered_run_max_number(leaves, block_idx);
                     let label_pad_width = ctx.text_width(
                         &format!("{}. ", max_num),
                         plain_font.font_type,
@@ -2516,7 +2501,32 @@ impl Renderer {
                 // from what follows as clearly as from what precedes.
                 current_y + self.list_interior_trailing(blocks, leaves, block_idx)
             }
-            BlockType::Table { rows } => self.layout_table(block_idx, rows, y, start_x, width, ctx),
+            BlockType::Table { rows } => {
+                // At the start of a list item, take the marker from an empty one.
+                let marker = tree_walk::marker_block_type(&leaves[block_idx]).and_then(|item| {
+                    self.layout_block(
+                        &Block::new(item),
+                        blocks,
+                        leaves,
+                        block_idx,
+                        quote_depth,
+                        list_levels,
+                        definition_depth,
+                        y,
+                        full_width,
+                        ctx,
+                    );
+                    self.layout_lines.pop()
+                });
+                let first_line = self.layout_lines.len();
+                let y_after =
+                    self.layout_table(block_idx, rows, y, interior_x, interior_width, ctx);
+                if let (Some(marker), Some(line)) = (marker, self.layout_lines.get_mut(first_line))
+                {
+                    line.runs.splice(0..0, marker.runs);
+                }
+                y_after
+            }
             BlockType::HorizontalRule => {
                 self.layout_horizontal_rule(block_idx, y, interior_x, interior_width)
             }
@@ -2718,7 +2728,7 @@ impl Renderer {
             row_y,
         });
 
-        current_y + BORDER + 10
+        current_y + BORDER + self.theme.table_spacing
     }
 
     /// Layout an inline block (paragraph, heading, etc.)
@@ -3945,6 +3955,13 @@ impl Renderer {
         // Find the layout line containing the cursor
         if let Some(line_index) = self.current_line_index_for_cursor() {
             let line = &self.layout_lines[line_index];
+
+            // A table is a single unit, so the caret is at its corner.
+            let mut tables = self.table_layouts.iter();
+            if let Some(table) = tables.find(|table| table.block_index == line.block_index) {
+                return Some((table.col_x[0], table.row_y[0], line.height));
+            }
+
             let mut x = line.base_x;
 
             for run in &line.runs {
@@ -4934,6 +4951,37 @@ The end.
             })
             .collect();
         Block::table(rows)
+    }
+
+    #[test]
+    fn tables_at_the_start_of_list_items_are_drawn_next_to_the_marker() {
+        for (md, marker) in [
+            ("- | a |\n  |---|\n  | b |\n- text\n", Some("• ")),
+            ("1. | a |\n   |---|\n   | b |\n2. text\n", Some("1. ")),
+            ("- text\n\n  | a |\n  |---|\n  | b |\n", None),
+        ] {
+            let doc = crate::markdown_converter::markdown_to_document(md);
+            let mut display = Renderer::new(0, 0, 600, 400);
+            display.editor_mut().set_document(doc);
+            let mut ctx = TestRenderContext::new_with_focus();
+            display.layout(&mut ctx);
+
+            let find = |text: &str| {
+                let mut runs = display
+                    .layout_lines
+                    .iter()
+                    .flat_map(|line| line.runs.iter().map(move |run| (line.y, run)));
+                runs.find(|(_, run)| &*run.text == text)
+                    .unwrap_or_else(|| panic!("no {text:?} in {md:?}"))
+            };
+            let table = &display.table_layouts[0];
+            // The table is aligned with the text of the list.
+            assert_eq!(table.col_x[0], find("text").1.x, "{md:?}");
+            assert!(find("b").0 > find("a").0);
+            if let Some(marker) = marker {
+                assert_eq!(find(marker).0, find("a").0, "{md:?}");
+            }
+        }
     }
 
     #[test]

@@ -471,22 +471,26 @@ pub fn set_leaf_inline(doc: &mut Document, path: &TreePath, content: &[InlineCon
     }
 }
 
+/// The list item a leaf is the start of, whatever kind of block it is itself.
+pub(crate) fn marker_block_type(info: &LeafInfo) -> Option<BlockType> {
+    info.marker.as_ref().map(|marker| BlockType::ListItem {
+        ordered: marker.ordered,
+        number: marker.ordinal,
+        checkbox: marker.checkbox,
+        depth: info.depth,
+    })
+}
+
 /// Build the presentation `BlockType` for a leaf (the transient descriptor the display
 /// and menus consume). Resolves table rows when the leaf is a table.
 pub fn leaf_block_type(doc: &Document, info: &LeafInfo) -> BlockType {
-    // A rule outranks any list marker around it. A `ListItem` block carries its
-    // content inline, and a rule has none, so reporting one as a list item would
-    // render an empty bullet and drop the rule entirely; losing the bullet is the
-    // lesser of the two.
-    if info.kind != ParaKind::HorizontalRule
-        && let Some(marker) = &info.marker
+    // Rules and tables outrank any list marker around them. A `ListItem` block
+    // carries its content inline, and they have none, so reporting one as a list
+    // item would render an empty bullet and drop the block entirely.
+    if !matches!(info.kind, ParaKind::HorizontalRule | ParaKind::Table)
+        && let Some(item) = marker_block_type(info)
     {
-        return BlockType::ListItem {
-            ordered: marker.ordered,
-            number: marker.ordinal,
-            checkbox: marker.checkbox,
-            depth: info.depth,
-        };
+        return item;
     }
     match &info.kind {
         ParaKind::Paragraph => {
@@ -1153,6 +1157,17 @@ mod tests {
         assert_eq!(leaves.len(), 1);
         assert!(leaves[0].marker.is_some(), "the tree still says list item");
         assert_eq!(leaf_block_type(&doc, &leaves[0]), BlockType::HorizontalRule);
+    }
+
+    #[test]
+    fn table_in_a_list_entry_outranks_the_bullet() {
+        let doc = parse("- | a |\n  |---|\n  | b |\n");
+        let leaves = enumerate_leaves(&doc);
+        assert!(leaves[0].marker.is_some());
+        let BlockType::Table { rows } = leaf_block_type(&doc, &leaves[0]) else {
+            panic!("not a table");
+        };
+        assert_eq!(rows.len(), 2);
     }
 
     // ----- Definition lists -----
