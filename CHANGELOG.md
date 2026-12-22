@@ -35,12 +35,12 @@ While pre-1.0, the minor version is bumped for breaking changes.
   has found itself. These can be in tables, too. (#26)
 - Alerts (`> [!NOTE]` in Markdown), which are quotes that have a kind. Both parts of a
   split alert keep it. `Theme::alert_backgrounds` gives alerts a background color for
-  each kind instead of the bar of a quote, and indents them on the right, too.
-- `tree_edit::para_at()` returns the paragraph at a path.
+  each kind instead of the bar of a quote, and indents them on the right, too. (#29)
+- `tree_edit::para_at()` returns the paragraph at a path. (#29)
 
 ### Changed
 
-- **Breaking:** `Theme` gained the field `alert_backgrounds`.
+- **Breaking:** `Theme` gained the field `alert_backgrounds`. (#29)
 - Tables behave like a paragraph with a single character: Delete removes the table the
   caret is on, and Backspace the one right above. Backspace on a table deletes the last
   character above it, or the paragraph there if it is empty. The caret is drawn at the
