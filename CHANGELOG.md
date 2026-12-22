@@ -17,14 +17,15 @@ While pre-1.0, the minor version is bumped for breaking changes.
   units* now: the caret steps over them, and they can be selected, styled and
   deleted, but only as a whole. Typing next to a block of HTML starts a new
   paragraph. Images are drawn in the color of links, everything else in
-  `Theme::raw_color`.
+  `Theme::raw_color`. (#19)
 
 ### Changed
 
-- **Breaking:** the `tdoc` dependency is now `0.13`.
+- **Breaking:** the `tdoc` dependency is now `0.13`. (#19)
 - **Breaking:** `TextRun` gained the field `raw`, and `Theme` the field
-  `raw_color`.
+  `raw_color`. (#19)
 - **Breaking:** images in Markdown documents are no longer links in the editor.
+  (#19)
 
 ## [0.6.1] - 2026-09-05
 
