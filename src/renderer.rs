@@ -3651,6 +3651,31 @@ impl Renderer {
         Some((cy, ch))
     }
 
+    /// The content-space `y` (top, before scroll is applied) and height of the
+    /// visual line holding `pos`, or `None` when `pos` isn't in the layout: the
+    /// counterpart of [`xy_to_position`](Self::xy_to_position), and of
+    /// [`cursor_content_y`](Self::cursor_content_y) for any position, without
+    /// moving the cursor there. Keeping the place shown in view while the width
+    /// changes is one use: the position at the top before the layout, its line
+    /// looked up again after. Call after [`draw`](Self::draw), so the layout is
+    /// current.
+    pub fn position_content_y(&self, pos: &DocumentPosition) -> Option<(i32, i32)> {
+        let block = self.index_for_path(&pos.path)?;
+        let in_block = || {
+            self.layout_lines
+                .iter()
+                .enumerate()
+                .filter(move |(_, line)| line.block_index == block)
+        };
+        // A position where a line wraps starts the next line: the line holding
+        // it, rather than the one it ends, if there is one. Else — the end of
+        // the block, an empty line — where the cursor would be.
+        in_block()
+            .find(|(_, line)| line.char_start <= pos.offset && pos.offset < line.char_end)
+            .or_else(|| in_block().find(|&(i, _)| self.offset_belongs_to_line(i, pos.offset)))
+            .map(|(_, line)| (line.y, line.height))
+    }
+
     /// 1-based column of the cursor, measured from the start of its visual
     /// line's text. Unlike a column derived from the raw screen x, this stays
     /// natural when the line is centered or indented (the offset is relative to
@@ -4500,6 +4525,40 @@ mod tests {
         let before = ctx.measured;
         display.layout(&mut ctx);
         assert_eq!(ctx.measured - before, first);
+    }
+
+    #[test]
+    fn position_content_y_finds_the_line_a_position_is_on() {
+        let mut ctx = TestRenderContext::new_with_focus();
+        let mut display = display_at_width(157, &mut ctx);
+        let cursor = display.editor().cursor().clone();
+        for line in display.layout_lines.clone() {
+            // A table's lines all hold offset 0 of its block: any position in it
+            // is on its first line.
+            if display.block_is_table(line.block_index) {
+                continue;
+            }
+            let pos = display.xy_to_position(line.base_x + 1, line.y - display.scroll_offset());
+            assert_eq!(
+                display.position_content_y(&pos),
+                Some((line.y, line.height)),
+                "{pos:?}"
+            );
+        }
+        // Without moving the cursor.
+        assert_eq!(display.editor().cursor(), cursor);
+
+        // The same place, after laying out for another width.
+        let pos = display.xy_to_position(0, display.layout_lines[3].y);
+        display.resize(0, 0, 400, 300);
+        display.draw(&mut ctx);
+        let (y, _) = display.position_content_y(&pos).unwrap();
+        let line = display
+            .layout_lines
+            .iter()
+            .find(|line| line.y == y)
+            .unwrap();
+        assert!((line.char_start..=line.char_end).contains(&pos.offset));
     }
 
     #[test]

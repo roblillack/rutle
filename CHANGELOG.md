@@ -12,6 +12,10 @@ While pre-1.0, the minor version is bumped for breaking changes.
 
 ### Added
 
+- `Renderer::position_content_y(&pos)`: the content-space y and height of the
+  visual line holding a position, without moving the cursor there — the
+  counterpart of `xy_to_position`, for keeping the place shown in view as the
+  width changes. (#18)
 - `Renderer::invalidate_measurements()` has the text measured again at the
   next layout, for a frontend whose `RenderContext` measures in other fonts at
   the same sizes. (#16)
