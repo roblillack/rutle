@@ -2718,7 +2718,7 @@ impl Renderer {
             row_y,
         });
 
-        current_y + BORDER + 10
+        current_y + BORDER + self.theme.table_spacing
     }
 
     /// Layout an inline block (paragraph, heading, etc.)
@@ -3945,6 +3945,13 @@ impl Renderer {
         // Find the layout line containing the cursor
         if let Some(line_index) = self.current_line_index_for_cursor() {
             let line = &self.layout_lines[line_index];
+
+            // A table is a single unit, so the caret is at its corner.
+            let mut tables = self.table_layouts.iter();
+            if let Some(table) = tables.find(|table| table.block_index == line.block_index) {
+                return Some((table.col_x[0], table.row_y[0], line.height));
+            }
+
             let mut x = line.base_x;
 
             for run in &line.runs {

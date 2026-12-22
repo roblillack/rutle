@@ -1140,22 +1140,22 @@ impl Editor {
         Ok(())
     }
 
-    /// Remove the horizontal rule at `path` and park the caret on a neighboring
+    /// Remove the leaf at `path` as a whole and park the caret on a neighboring
     /// leaf — the start of the following one when `land_after`, otherwise the end
-    /// of the preceding one, each falling back to the other side when the rule was
-    /// the document's first or last leaf.
+    /// of the preceding one, each falling back to the other side when the removed
+    /// one was the document's first or last leaf.
     ///
     /// Removal shifts sibling indices, so the caret is re-derived from leaf
-    /// *ordinals*: the leaf that followed the rule inherits the rule's own
-    /// ordinal, and the one before it keeps `ordinal - 1`.
-    fn remove_rule_at(&mut self, path: &TreePath, land_after: bool) -> EditResult {
+    /// *ordinals*: the leaf that followed the removed one inherits its ordinal,
+    /// and the one before it keeps `ordinal - 1`.
+    fn remove_leaf_at(&mut self, path: &TreePath, land_after: bool) -> EditResult {
         let Some(ordinal) = self.leaf_index(path) else {
             return Ok(());
         };
         tree_edit::remove_node_at(&mut self.tdoc, path);
 
         // Landing on the follower means its start, on the predecessor its end —
-        // either way, the edge nearest where the rule was.
+        // either way, the edge nearest where the removed leaf was.
         let paths = self.leaf_paths();
         let at_start = paths
             .get(ordinal)
@@ -1203,20 +1203,31 @@ impl Editor {
         // press one block below — at the very start of the leaf that follows a
         // rule — deletes it too, which is how a thematic break is normally
         // removed; without it the caret would just stall against an unmergeable
-        // neighbor.
+        // neighbor. A table is like a paragraph of a single character with the
+        // caret in front, so only the latter goes for it.
         if self.is_rule_leaf(&path) {
-            return self.remove_rule_at(&path, false);
+            return self.remove_leaf_at(&path, false);
         }
         if offset == 0
             && let Some(prev) = tree_walk::prev_leaf_path(&self.tdoc, &path)
-            && self.is_rule_leaf(&prev)
+            && self.is_atomic_leaf(&prev)
         {
-            return self.remove_rule_at(&prev, true);
+            return self.remove_leaf_at(&prev, true);
         }
-
         if self.is_atomic_leaf(&path) {
+            // The table can't be merged into the leaf above, so delete the last
+            // character there, or the leaf itself if there is nothing in it.
+            if let Some(prev) = tree_walk::prev_leaf_path(&self.tdoc, &path) {
+                let len = self.leaf_text_len(&prev);
+                if len == 0 {
+                    return self.remove_leaf_at(&prev, true);
+                }
+                self.set_cursor(DocumentPosition::at(prev, len));
+                return self.delete_backward();
+            }
             return Ok(());
         }
+
         if offset == 0 {
             // Backspace at the start of a nested list item outdents it instead of merging.
             if self.cursor_is_list_item() && self.cursor_list_depth() > 0 {
@@ -1309,25 +1320,31 @@ impl Editor {
         let offset = self.cursor.offset;
         let len = self.leaf_text_len(&path);
 
-        // The forward mirror of Backspace's rule handling: Delete on a rule, or at
-        // the end of the leaf just above one, removes the rule.
-        if self.is_rule_leaf(&path) {
-            return self.remove_rule_at(&path, true);
+        // Delete on a rule or table, or at the end of the leaf just above a rule,
+        // removes it.
+        if self.is_atomic_leaf(&path) {
+            return self.remove_leaf_at(&path, true);
         }
         if offset >= len
             && let Some(next) = tree_walk::next_leaf_path(&self.tdoc, &path)
             && self.is_rule_leaf(&next)
         {
-            return self.remove_rule_at(&next, false);
+            return self.remove_leaf_at(&next, false);
         }
 
-        if self.is_atomic_leaf(&path) {
-            return Ok(());
-        }
         if offset >= len {
+            // The caret in front of a table is on the table, so go there first.
+            if let Some(next) = tree_walk::next_leaf_path(&self.tdoc, &path)
+                && self.is_atomic_leaf(&next)
+            {
+                if len == 0 {
+                    return self.remove_leaf_at(&path, true);
+                }
+                self.cursor = DocumentPosition::at(next, 0);
+                return Ok(());
+            }
             // Merge the following leaf into this one (cursor stays at the join point).
             if let Some(next_path) = tree_walk::next_leaf_path(&self.tdoc, &path)
-                && !self.is_atomic_leaf(&next_path)
                 && !self.is_unmergeable(&path, &next_path)
             {
                 tree_edit::merge_with_previous(&mut self.tdoc, &next_path);
@@ -1409,6 +1426,19 @@ impl Editor {
         if start.path == end.path {
             self.delete_intra_leaf_range(&start.path, start.offset, end.offset);
             self.cursor = start.clone();
+        } else if self.is_atomic_leaf(&start.path)
+            && let (Some(s_idx), Some(e_idx)) =
+                (self.leaf_index(&start.path), self.leaf_index(&end.path))
+        {
+            // A table or rule cannot take in the rest of the end leaf, so that one
+            // stays, unless it is such a block, too.
+            let end_is_atomic = self.is_atomic_leaf(&end.path);
+            self.delete_intra_leaf_range(&end.path, 0, end.offset);
+            for _ in s_idx..e_idx + usize::from(end_is_atomic) {
+                if let Some(path) = self.leaf_paths().get(s_idx).cloned() {
+                    self.remove_leaf_at(&path, true)?;
+                }
+            }
         } else if let (Some(s_idx), Some(e_idx)) =
             (self.leaf_index(&start.path), self.leaf_index(&end.path))
         {
@@ -7948,6 +7978,77 @@ mod tests {
                 BlockType::Paragraph,
             ]
         );
+    }
+
+    const TABLE: &str = "A\n\n| 1   |\n|-----|\n| 2   |\n\nB";
+
+    fn editor_at(source: &str, paragraph: usize, offset: usize) -> Editor {
+        let mut e = Editor::new();
+        e.set_document(markdown_to_document(source));
+        e.set_cursor(DocumentPosition::at(TreePath::root(paragraph), offset));
+        e
+    }
+
+    #[test]
+    fn tables_can_be_deleted() {
+        let mut e = editor_at(TABLE, 2, 0);
+        e.delete_backward().unwrap();
+        assert_eq!(md(&e), "A\n\nB");
+        assert_eq!(e.cursor(), DocumentPosition::at(TreePath::root(1), 0));
+
+        let mut e = editor_at(TABLE, 1, 0);
+        e.delete_forward().unwrap();
+        assert_eq!(md(&e), "A\n\nB");
+        assert_eq!(e.cursor(), DocumentPosition::at(TreePath::root(1), 0));
+    }
+
+    #[test]
+    fn deleting_across_the_start_of_a_table() {
+        let table = DocumentPosition::at(TreePath::root(1), 0);
+        let above = DocumentPosition::at(TreePath::root(0), 1);
+        let mut e = editor_at(&TABLE.replace('A', "AX"), 1, 0);
+        e.delete_backward().unwrap();
+        assert_eq!((md(&e).as_str(), e.cursor()), (TABLE, above));
+        // Delete only goes to the table, as that is what it would delete next.
+        e.delete_forward().unwrap();
+        assert_eq!((md(&e).as_str(), e.cursor()), (TABLE, table));
+
+        // There is nothing in front of a table at the start.
+        let mut e = editor_at(TABLE.trim_start_matches("A\n\n"), 0, 0);
+        e.delete_backward().unwrap();
+        assert_eq!(e.leaf_count(), 2);
+    }
+
+    #[test]
+    fn empty_paragraphs_above_a_table_can_be_deleted() {
+        let mut e = editor_at(TABLE, 0, 0);
+        e.delete_forward().unwrap();
+        e.delete_forward().unwrap();
+        assert!(md(&e).starts_with("| 1"));
+        assert_eq!(e.cursor().path, TreePath::root(0));
+
+        let mut e = editor_at(TABLE, 0, 0);
+        e.delete_forward().unwrap();
+        e.set_cursor(DocumentPosition::at(TreePath::root(1), 0));
+        e.delete_backward().unwrap();
+        assert!(md(&e).starts_with("| 1"));
+        assert_eq!(e.cursor().path, TreePath::root(0));
+    }
+
+    #[test]
+    fn deleting_a_selection_that_starts_at_a_table_keeps_the_rest() {
+        for source in [TABLE, "A\n\n---\n\nB"] {
+            let mut e = editor_at(&source.replace('B', "BC"), 1, 0);
+            e.extend_selection_to(DocumentPosition::at(TreePath::root(2), 1));
+            e.delete_selection().unwrap();
+            assert_eq!(md(&e), "A\n\nC");
+            assert_eq!(e.cursor(), DocumentPosition::at(TreePath::root(1), 0));
+        }
+
+        let mut e = editor_at("X\n\n---\n\nA\n\n---\n\nB", 1, 0);
+        e.extend_selection_to(DocumentPosition::at(TreePath::root(3), 0));
+        e.delete_selection().unwrap();
+        assert_eq!(md(&e), "X\n\nB");
     }
 
     #[test]

@@ -63,5 +63,5 @@
   <text x="288" y="161" fill="#000000" font-family="'DejaVu Sans Mono', Menlo, Consolas, monospace" font-size="14" font-weight="normal" font-style="normal" textLength="32" lengthAdjust="spacingAndGlyphs" xml:space="preserve" clip-path="url(#clip-0-0-520-360)">root</text>
   <text x="397" y="161" fill="#000000" font-family="'DejaVu Sans Mono', Menlo, Consolas, monospace" font-size="14" font-weight="normal" font-style="normal" textLength="32" lengthAdjust="spacingAndGlyphs" xml:space="preserve" clip-path="url(#clip-0-0-520-360)">path</text>
   <text x="72" y="178" fill="#000000" font-family="'DejaVu Sans Mono', Menlo, Consolas, monospace" font-size="14" font-weight="normal" font-style="normal" textLength="64" lengthAdjust="spacingAndGlyphs" xml:space="preserve" clip-path="url(#clip-0-0-520-360)">Markdown</text>
-  <rect x="32" y="14" width="2" height="17" fill="#000000" clip-path="url(#clip-0-0-520-360)"/>
+  <rect x="25" y="10" width="2" height="17" fill="#000000" clip-path="url(#clip-0-0-520-360)"/>
 </svg>
