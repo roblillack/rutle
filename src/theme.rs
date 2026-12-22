@@ -17,6 +17,12 @@ pub struct Theme {
     pub quote_bar_color: u32,
     pub quote_bar_width: u32,
 
+    /// Background colors of alerts: quotes starting with `[!NOTE]`, `[!TIP]`,
+    /// `[!IMPORTANT]`, `[!WARNING]`, and `[!CAUTION]`, in this order. All others look
+    /// like notes. With these set, alerts have no bar, and are indented by
+    /// `quote_indent` on the right, too. `None`, the default, draws them as quotes.
+    pub alert_backgrounds: Option<[u32; 5]>,
+
     pub table_border_color: u32,
     pub table_header_background: u32,
 
@@ -221,14 +227,15 @@ pub struct Theme {
 impl Default for Theme {
     fn default() -> Self {
         Self {
-            background_color: 0xFFFFF5FF,        // Off-white background
-            selection_color: 0xB4D5FEFF,         // Light blue selection color
-            cursor_color: 0x000000FF,            // Black cursor
-            quote_bar_color: 0xCCCCCCFF,         // Light gray quote bar
-            quote_bar_width: 4,                  // Width of the quote bar
-            table_border_color: 0xBBBBBBFF,      // Gray table grid lines
+            background_color: 0xFFFFF5FF, // Off-white background
+            selection_color: 0xB4D5FEFF,  // Light blue selection color
+            cursor_color: 0x000000FF,     // Black cursor
+            quote_bar_color: 0xCCCCCCFF,  // Light gray quote bar
+            quote_bar_width: 4,           // Width of the quote bar
+            alert_backgrounds: None,
+            table_border_color: 0xBBBBBBFF, // Gray table grid lines
             table_header_background: 0xEEEEE5FF, // Subtle header row fill
-            horizontal_rule_color: 0xCCCCCCFF,   // Light gray thematic break
+            horizontal_rule_color: 0xCCCCCCFF, // Light gray thematic break
             horizontal_rule_thickness: 1,
             link_color: 0x0000EEFF,             // Standard blue link color
             raw_color: 0x808080FF,              // Gray, it is not part of the text

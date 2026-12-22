@@ -8,6 +8,7 @@
 use super::editor::*;
 use super::reveal::{RevealReconciler, RevealStyle, item_reveal_styles, reveal_styles};
 use super::structured_document::*;
+use super::tree_edit;
 use super::tree_path::{DocumentPosition, PathSegment, TreePath};
 use super::tree_walk::{self, LeafInfo};
 use crate::render_context::CaretLean;
@@ -19,6 +20,7 @@ use crate::theme::{FontSettings, Theme};
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
+use tdoc::AlertKind;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// A search match in the document
@@ -93,6 +95,16 @@ struct RuleLayout {
     y: i32,
     /// Height of that row; the rule is centered within it.
     height: i32,
+}
+
+/// The background of an alert, relative to the content.
+#[derive(Clone, Debug, PartialEq)]
+struct AlertLayout {
+    left: i32,
+    right: i32,
+    top: i32,
+    bottom: i32,
+    color: u32,
 }
 
 /// Finalize the current visual line: record its char range and wrap flag, then
@@ -1028,6 +1040,8 @@ pub struct Renderer {
     // `layout_leaves`. Precomputed at layout time because a bar's column depends on
     // the leaf's interleaved list nesting (see `quote_bar_positions`).
     layout_leaf_bars: Vec<Vec<i32>>,
+    // The backgrounds of the alerts, outer ones first.
+    alert_layouts: Vec<AlertLayout>,
     // The edit revision `layout_leaves`/`layout_blocks` were projected at. The
     // projection depends on the document alone, so a layout for another width
     // or theme reuses it as long as the document hasn't been handed out for
@@ -1093,6 +1107,7 @@ impl Renderer {
             measured_runs: Vec::new(),
             measurements_valid: false,
             layout_leaf_bars: Vec::new(),
+            alert_layouts: Vec::new(),
             layout_valid: false,
             edit_revision: 0,
             scroll_offset: 0,
@@ -1326,6 +1341,9 @@ impl Renderer {
             self.measurements_valid = true;
         }
 
+        let leaf_alerts: Vec<Vec<(usize, usize, u32)>> =
+            leaves.iter().map(|info| self.alerts_around(info)).collect();
+        let mut extents = Vec::with_capacity(blocks.len());
         let mut prev_bottom = 0;
         for block_idx in 0..blocks.len() {
             if self.theme.classic_block_spacing {
@@ -1338,6 +1356,8 @@ impl Renderer {
                 current_y += base_gap.max(prev_bottom).max(top * lh);
                 prev_bottom = bottom * lh;
             }
+            let top = current_y;
+            let right_indent = leaf_alerts[block_idx].len() as i32 * self.theme.quote_indent;
             current_y = self.layout_block(
                 &blocks[block_idx],
                 &blocks,
@@ -1347,9 +1367,10 @@ impl Renderer {
                 leaves[block_idx].list_levels,
                 leaves[block_idx].definition_depth,
                 current_y,
-                content_width,
+                content_width - right_indent,
                 ctx,
             );
+            extents.push((top, current_y));
         }
 
         // Precompute the quote-bar columns for every leaf now that markers (whose
@@ -1358,12 +1379,81 @@ impl Renderer {
         for block_idx in 0..blocks.len() {
             leaf_bars.push(self.quote_bar_positions(&leaves, block_idx, ctx));
         }
+        self.layout_alerts(&leaves, &leaf_alerts, &extents, &mut leaf_bars);
 
         self.layout_leaves = leaves;
         self.layout_blocks = blocks;
         self.projected_revision = Some(self.edit_revision);
         self.layout_leaf_bars = leaf_bars;
         self.layout_valid = true;
+    }
+
+    /// The alerts around a leaf, outermost first: which of the quotes around it they
+    /// are, the length of their path, and their color. Empty if they look like quotes.
+    fn alerts_around(&self, info: &LeafInfo) -> Vec<(usize, usize, u32)> {
+        let Some(colors) = self.theme.alert_backgrounds else {
+            return Vec::new();
+        };
+        if info.quote_depth == 0 {
+            return Vec::new();
+        }
+        let segments = info.path.segments();
+        let quotes = (0..segments.len())
+            .filter(|&depth| matches!(segments[depth], PathSegment::QuoteChild(_)));
+        quotes
+            .enumerate()
+            .filter_map(|(level, depth)| {
+                let path = TreePath(segments[..depth].to_vec());
+                let quote = tree_edit::para_at(self.editor.document(), &path)?;
+                let color = match quote.alert()? {
+                    AlertKind::Note | AlertKind::Other(_) => colors[0],
+                    AlertKind::Tip => colors[1],
+                    AlertKind::Important => colors[2],
+                    AlertKind::Warning => colors[3],
+                    AlertKind::Caution => colors[4],
+                };
+                Some((level, depth, color))
+            })
+            .collect()
+    }
+
+    /// Place the backgrounds of all alerts, and remove their bars from `leaf_bars`.
+    /// `extents` are the top and bottom of each leaf.
+    fn layout_alerts(
+        &mut self,
+        leaves: &[LeafInfo],
+        leaf_alerts: &[Vec<(usize, usize, u32)>],
+        extents: &[(i32, i32)],
+        leaf_bars: &mut [Vec<i32>],
+    ) {
+        self.alert_layouts.clear();
+        let content_right =
+            self.w - self.theme.padding_horizontal - self.theme.wrap_width_reduction;
+        // Where the backgrounds of the alerts around the current leaf are.
+        let mut open: Vec<(&[PathSegment], usize)> = Vec::new();
+        for (idx, info) in leaves.iter().enumerate() {
+            let segments = info.path.segments();
+            let (top, bottom) = extents[idx];
+            open.retain(|(path, _)| segments.starts_with(path));
+            // The outer ones are open already.
+            for &(level, depth, color) in &leaf_alerts[idx][open.len()..] {
+                let nesting = open.len() as i32;
+                open.push((&segments[..depth], self.alert_layouts.len()));
+                self.alert_layouts.push(AlertLayout {
+                    left: leaf_bars[idx][level] - self.theme.quote_bar_offset,
+                    right: content_right - nesting * self.theme.quote_indent,
+                    top,
+                    bottom,
+                    color,
+                });
+            }
+            for &(_, layout) in &open {
+                self.alert_layouts[layout].bottom = bottom;
+            }
+            for &(level, ..) in leaf_alerts[idx].iter().rev() {
+                leaf_bars[idx].remove(level);
+            }
+        }
     }
 
     /// The tree path of the leaf at frame index `idx` (empty path if out of range).
@@ -3363,18 +3453,27 @@ impl Renderer {
         }
         let viewport_top = self.scroll_offset;
         let viewport_bottom = self.scroll_offset + self.h;
-        let content_left = self.theme.padding_horizontal;
-        let content_right = self.w - self.theme.padding_horizontal;
         let f = self.theme.code_text;
         // Fence width is measured in cells via the code font's space width.
         let cell = (ctx.text_width("-", f.font_type, f.font_style, f.font_size) as i32).max(1);
-        let count = ((content_right - content_left) / cell).max(1) as usize;
-        let rule: String = "-".repeat(count);
 
         let mut block = usize::MAX;
         let mut first_y = 0;
         let mut last_y = 0;
         let flush = |display: &Self, block: usize, ctx: &mut dyn RenderContext, ys: [i32; 2]| {
+            let mut content_left = display.theme.padding_horizontal;
+            let mut content_right = display.w - display.theme.padding_horizontal;
+            // In an alert, stay between its paddings.
+            let mut alerts = display.alert_layouts.iter();
+            if let Some(alert) = alerts.rfind(|alert| (alert.top..alert.bottom).contains(&ys[0])) {
+                let mut lines = display.layout_lines.iter();
+                if let Some(line) = lines.find(|line| line.block_index == block) {
+                    content_left = line.base_x - display.theme.code_block_indent;
+                }
+                content_right = alert.right - display.theme.quote_indent;
+            }
+            let count = ((content_right - content_left) / cell).max(1) as usize;
+            let rule: String = "-".repeat(count);
             let language = match &display.layout_blocks[block].block_type {
                 BlockType::CodeBlock { language } => language.as_deref(),
                 _ => None,
@@ -3530,6 +3629,23 @@ impl Renderer {
         }
     }
 
+    /// Draw the backgrounds of alerts.
+    fn draw_alerts(&self, ctx: &mut dyn RenderContext) {
+        for alert in &self.alert_layouts {
+            let top = alert.top.max(self.scroll_offset);
+            let bottom = alert.bottom.min(self.scroll_offset + self.h);
+            if top < bottom && alert.left < alert.right {
+                ctx.set_color(alert.color);
+                ctx.draw_rect_filled(
+                    self.x + alert.left,
+                    self.y + top - self.scroll_offset,
+                    alert.right - alert.left,
+                    bottom - top,
+                );
+            }
+        }
+    }
+
     /// Draw the vertical quote bars for every visible line.
     ///
     /// A bar is drawn from a line's top down to the *next* line's top whenever that
@@ -3593,6 +3709,8 @@ impl Renderer {
         // Draw visible lines
         let viewport_top = self.scroll_offset;
         let viewport_bottom = self.scroll_offset + self.h;
+
+        self.draw_alerts(ctx);
 
         // Table grid lines and header fills sit behind the cell text.
         self.draw_tables(ctx);
@@ -5023,6 +5141,66 @@ The end.
                 "leaf {:?} lost its quote depth",
                 info.path
             );
+        }
+    }
+
+    #[test]
+    fn alerts_have_a_background_instead_of_a_bar() {
+        let md = "> [!TIP]\n> Text\n>\n> > Inner\n\n> [!other]\n> Second\n\n> Quote\n";
+        let document = tdoc::markdown::parse(std::io::Cursor::new(md)).unwrap();
+        let mut display = Renderer::new(0, 0, 600, 400);
+        display.set_theme(Theme {
+            alert_backgrounds: Some([1, 2, 3, 4, 5]),
+            ..Theme::default()
+        });
+        display.editor_mut().set_document(document);
+        display.layout(&mut TestRenderContext::new_with_focus());
+
+        let line_of = |text: &str| {
+            let mut lines = display.layout_lines.iter();
+            lines
+                .find(|line| line.runs.iter().any(|run| &*run.text == text))
+                .unwrap_or_else(|| panic!("no {text:?}"))
+        };
+        let [tip, other] = &display.alert_layouts[..] else {
+            panic!("{:?}", display.alert_layouts);
+        };
+        assert_eq!((tip.color, other.color), (2, 1));
+        assert!(tip.top <= line_of("Text").y && line_of("Inner").y < tip.bottom);
+        assert!(tip.bottom <= other.top);
+        let pad = display.theme.padding_horizontal;
+        assert_eq!((tip.left, tip.right), (pad, 600 - pad));
+
+        // Only the quotes have a bar.
+        let bars = |text: &str| display.layout_leaf_bars[line_of(text).block_index].len();
+        assert_eq!(["Text", "Inner", "Second", "Quote"].map(bars), [0, 1, 0, 1]);
+    }
+
+    #[test]
+    fn text_of_alerts_is_indented_on_both_sides() {
+        let words = "word ".repeat(100);
+        let md = format!("> [!NOTE]\n> {words}\n");
+        let document = tdoc::markdown::parse(std::io::Cursor::new(md)).unwrap();
+        let mut display = Renderer::new(0, 0, 600, 400);
+        display.set_theme(Theme {
+            alert_backgrounds: Some([1; 5]),
+            wrap_defer_trailing_space: true,
+            ..Theme::default()
+        });
+        display.editor_mut().set_document(document);
+        let mut ctx = TestRenderContext::new_with_focus();
+        display.layout(&mut ctx);
+        let alert = &display.alert_layouts[0];
+        let indent = display.theme.quote_indent;
+        for run in display.layout_lines.iter().flat_map(|line| &line.runs) {
+            let width = ctx.text_width(
+                run.text.trim_end(),
+                run.font_type,
+                run.font_style,
+                run.font_size,
+            );
+            assert!(run.x >= alert.left + indent);
+            assert!(run.x + width as i32 <= alert.right - indent);
         }
     }
 

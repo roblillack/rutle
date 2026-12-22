@@ -206,7 +206,8 @@ impl Editor {
     }
 
     /// Create an editor wrapping an existing tdoc document.
-    pub fn with_tdoc(tdoc: Document) -> Self {
+    pub fn with_tdoc(mut tdoc: Document) -> Self {
+        tree_edit::fill_empty_alerts(&mut tdoc.paragraphs);
         let baseline = EditorSnapshot {
             tdoc: tdoc.clone(),
             cursor: DocumentPosition::start(),
@@ -247,6 +248,7 @@ impl Editor {
     /// clears undo/redo history, making the new document the undo baseline.
     pub fn set_document(&mut self, document: Document) {
         self.tdoc = document;
+        tree_edit::fill_empty_alerts(&mut self.tdoc.paragraphs);
         self.cursor = DocumentPosition::start();
         self.selection = None;
         self.normalize_cursor();
@@ -2175,7 +2177,7 @@ impl Editor {
             let lifted: Vec<Paragraph> = drained
                 .into_iter()
                 .flat_map(|p| match p {
-                    Paragraph::Quote { children } => children,
+                    Paragraph::Quote { children, .. } => children,
                     other => vec![other],
                 })
                 .collect();
@@ -3030,7 +3032,7 @@ impl Editor {
         };
         let (i, c) = (*i, *c);
         let offset = self.cursor.offset;
-        let Some(Paragraph::Quote { children }) = self.tdoc.paragraphs.get(i).cloned() else {
+        let Some(Paragraph::Quote { children, .. }) = self.tdoc.paragraphs.get(i).cloned() else {
             return Ok(());
         };
         self.tdoc.paragraphs.remove(i);
@@ -4569,7 +4571,7 @@ mod tests {
         editor.set_block_type(BlockType::BlockQuote).unwrap();
         // A plain quote, not a quoted heading.
         assert_eq!(md(&editor), "> Title");
-        if let Paragraph::Quote { children } = &editor.document().paragraphs[0] {
+        if let Paragraph::Quote { children, .. } = &editor.document().paragraphs[0] {
             assert!(matches!(children[0], Paragraph::Text { .. }));
         } else {
             panic!("expected a quote");
@@ -4682,7 +4684,7 @@ mod tests {
             .wrap_selection(tree_edit::ContainerKind::Quote)
             .unwrap();
         assert_eq!(md(&editor), "> ## Title");
-        if let Paragraph::Quote { children } = &editor.document().paragraphs[0] {
+        if let Paragraph::Quote { children, .. } = &editor.document().paragraphs[0] {
             assert!(matches!(children[0], Paragraph::Header2 { .. }));
         } else {
             panic!("expected a quote");
@@ -5500,7 +5502,7 @@ mod tests {
         assert!(matches!(paras[0], Paragraph::UnorderedList { .. }));
         assert!(matches!(paras[1], Paragraph::Quote { .. }));
         assert!(matches!(paras[2], Paragraph::UnorderedList { .. }));
-        if let Paragraph::Quote { children } = &paras[1] {
+        if let Paragraph::Quote { children, .. } = &paras[1] {
             assert!(matches!(children[0], Paragraph::Text { .. }));
         } else {
             panic!("expected the middle item to become a quote");
@@ -5954,7 +5956,7 @@ mod tests {
         editor.set_cursor(DocumentPosition::at(TreePath::root(1), 0));
         editor.indent().unwrap();
         assert_eq!(editor.document().paragraphs.len(), 1);
-        let Paragraph::Quote { children } = &editor.document().paragraphs[0] else {
+        let Paragraph::Quote { children, .. } = &editor.document().paragraphs[0] else {
             panic!("expected a quote");
         };
         assert_eq!(children.len(), 2, "paragraph became a quote child");
@@ -5981,7 +5983,7 @@ mod tests {
         assert!(editor.can_nest_selection_into_adjacent());
 
         editor.indent().unwrap();
-        let Paragraph::Quote { children } = &editor.document().paragraphs[0] else {
+        let Paragraph::Quote { children, .. } = &editor.document().paragraphs[0] else {
             panic!("outer quote should survive");
         };
         assert_eq!(
@@ -6028,7 +6030,7 @@ mod tests {
         assert!(editor.cursor_can_indent());
 
         editor.indent().unwrap();
-        let Paragraph::Quote { children } = &editor.document().paragraphs[0] else {
+        let Paragraph::Quote { children, .. } = &editor.document().paragraphs[0] else {
             panic!("outer quote should survive");
         };
         let Paragraph::UnorderedList { entries } = &children[1] else {
@@ -6079,7 +6081,7 @@ mod tests {
             1,
             "the emptied outer list was removed; only the quote remains"
         );
-        let Paragraph::Quote { children } = &editor.document().paragraphs[0] else {
+        let Paragraph::Quote { children, .. } = &editor.document().paragraphs[0] else {
             panic!("expected the quote to absorb the item");
         };
         assert_eq!(
@@ -6114,7 +6116,7 @@ mod tests {
             2,
             "quote + the leftover list"
         );
-        let Paragraph::Quote { children } = &editor.document().paragraphs[0] else {
+        let Paragraph::Quote { children, .. } = &editor.document().paragraphs[0] else {
             panic!("expected the quote");
         };
         assert_eq!(
@@ -6159,7 +6161,7 @@ mod tests {
             2,
             "the item left the quote as a sibling list"
         );
-        let Paragraph::Quote { children } = &editor.document().paragraphs[0] else {
+        let Paragraph::Quote { children, .. } = &editor.document().paragraphs[0] else {
             panic!("the quote keeps its own text");
         };
         assert_eq!(children.len(), 1, "only the quote's text remains inside it");
@@ -7710,7 +7712,7 @@ mod tests {
 
         // Enter #1: empty continuation paragraph → a new (empty) list item; item survives.
         editor.insert_newline().unwrap();
-        let Paragraph::Quote { children } = &editor.document().paragraphs[0] else {
+        let Paragraph::Quote { children, .. } = &editor.document().paragraphs[0] else {
             panic!("outer quote should survive");
         };
         assert_eq!(
@@ -7741,7 +7743,7 @@ mod tests {
 
         // Enter #2: the empty item exits the list, landing as a quote child after the list.
         editor.insert_newline().unwrap();
-        let Paragraph::Quote { children } = &editor.document().paragraphs[0] else {
+        let Paragraph::Quote { children, .. } = &editor.document().paragraphs[0] else {
             panic!("outer quote should survive");
         };
         assert_eq!(

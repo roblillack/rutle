@@ -50,3 +50,7 @@ pre-release-replacements = [
     { file = "CHANGELOG.md", search = "<!-- next-header -->", replace = "<!-- next-header -->\n\n## [Unreleased] - ReleaseDate", exactly = 1 },
     { file = "CHANGELOG.md", search = "<!-- next-url -->", replace = "<!-- next-url -->\n[Unreleased]: https://github.com/roblillack/rutle/compare/{{tag_name}}...HEAD", exactly = 1 },
 ]
+
+# Until there is a release of tdoc with https://github.com/roblillack/tdoc/pull/70.
+[patch.crates-io]
+tdoc = { git = "https://github.com/roblillack/tdoc", rev = "8f4b5e85332e94e7ec120ff21fc3ea959c31c689" }

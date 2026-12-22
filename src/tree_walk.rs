@@ -113,7 +113,7 @@ fn walk_para(
         }),
         Paragraph::Table { .. } => leaf(ParaKind::Table),
         Paragraph::HorizontalRule => leaf(ParaKind::HorizontalRule),
-        Paragraph::Quote { children } => {
+        Paragraph::Quote { children, .. } => {
             for (c, child) in children.iter().enumerate() {
                 walk_para(
                     child,
@@ -307,7 +307,7 @@ fn resolve<'a>(doc: &'a Document, path: &TreePath) -> Option<LeafRef<'a>> {
     let mut cur = Cur::Para(doc.paragraphs.get(*i)?);
     for seg in segs {
         cur = match (cur, seg) {
-            (Cur::Para(Paragraph::Quote { children }), PathSegment::QuoteChild(c)) => {
+            (Cur::Para(Paragraph::Quote { children, .. }), PathSegment::QuoteChild(c)) => {
                 Cur::Para(children.get(*c)?)
             }
             (
@@ -370,7 +370,7 @@ pub fn leaf_spans_mut<'a>(doc: &'a mut Document, path: &TreePath) -> Option<&'a 
     let mut cur = Cur::Para(doc.paragraphs.get_mut(*i)?);
     for seg in segs {
         cur = match (cur, seg) {
-            (Cur::Para(Paragraph::Quote { children }), PathSegment::QuoteChild(c)) => {
+            (Cur::Para(Paragraph::Quote { children, .. }), PathSegment::QuoteChild(c)) => {
                 Cur::Para(children.get_mut(*c)?)
             }
             (
@@ -595,7 +595,7 @@ fn analyze_path(doc: &Document, path: &TreePath) -> Option<(Vec<Frame>, BlockTyp
     let mut def_depth = 0usize;
     for seg in segs {
         cur = match (cur, seg) {
-            (Cur::Para(Paragraph::Quote { children }), PathSegment::QuoteChild(c)) => {
+            (Cur::Para(Paragraph::Quote { children, .. }), PathSegment::QuoteChild(c)) => {
                 frames.push(Frame {
                     block: BlockType::BlockQuote,
                     para_count: children.len(),
