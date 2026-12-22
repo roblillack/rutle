@@ -270,6 +270,29 @@ fn extent_backward(
     (start, offset)
 }
 
+/// The tags at `offset` in the order they are shown, and whether each is an opening one.
+fn tags_at(model: &RevealModel, offset: usize) -> Vec<(RevealStyle, bool)> {
+    let mut tags = Vec::new();
+    for (o, closes, opens) in &model.boundaries {
+        if *o == offset {
+            tags.extend(closes.iter().map(|s| (*s, false)));
+            tags.extend(opens.iter().map(|s| (*s, true)));
+        }
+    }
+    tags
+}
+
+/// The edge of a link at `offset`: whether it is the start of the link, and how many
+/// tags are in front of the one of the link. `None` inside of links, away from them,
+/// and between two links that touch, as there are no tags to tell the positions apart.
+pub(crate) fn link_edge_at(content: &[InlineContent], offset: usize) -> Option<(bool, usize)> {
+    tags_at(&build_reveal_model(content), offset)
+        .iter()
+        .enumerate()
+        .find(|(_, (style, _))| *style == RevealStyle::Link)
+        .map(|(index, (_, is_start))| (*is_start, index))
+}
+
 /// Number of reveal tags rendered at byte `offset` — the count of intermediate
 /// cursor stops there. Zero when `offset` is not a style boundary, so the caret
 /// steps a plain character.
@@ -340,13 +363,7 @@ pub(crate) fn reveal_tag_to_remove(
 ) -> Option<(RevealStyle, usize, usize)> {
     let model = build_reveal_model(content);
 
-    let mut tags: Vec<(RevealStyle, bool)> = Vec::new();
-    for (o, closes, opens) in &model.boundaries {
-        if *o == offset {
-            tags.extend(closes.iter().map(|s| (*s, false)));
-            tags.extend(opens.iter().map(|s| (*s, true)));
-        }
-    }
+    let tags = tags_at(&model, offset);
 
     let idx = if backward {
         reveal_stop.checked_sub(1)?
