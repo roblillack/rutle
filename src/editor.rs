@@ -385,6 +385,12 @@ impl Editor {
         self.cursor_reveal_stop
     }
 
+    /// Put the caret past the first `stop` reveal tags at its offset.
+    pub(crate) fn set_cursor_reveal_stop(&mut self, stop: usize) {
+        self.cursor_reveal_stop =
+            stop.min(self.reveal_stops_at(&self.cursor.path, self.cursor.offset));
+    }
+
     /// The caret's current affinity — which side of a style boundary it associates
     /// with. Consumed by the display to point the caret's direction indicator and by
     /// [`Self::insert_text`] to pick the style newly typed text inherits.
