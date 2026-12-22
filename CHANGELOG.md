@@ -75,6 +75,9 @@ While pre-1.0, the minor version is bumped for breaking changes.
 
 ### Fixed
 
+- A table that is the first thing in a list item is drawn next to the marker of the item,
+  instead of only the marker, and `tree_walk::leaf_block_type` reports it as a table.
+  Other tables in list items are aligned with the text of the item. (#28)
 - Deleting a selection that starts at a table or horizontal rule removes that, and no
   longer the rest of the paragraph the selection ends in. (#28)
 - Lines only wrap at whitespace. They used to wrap where the style changes or a link ends,

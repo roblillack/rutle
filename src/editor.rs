@@ -8003,6 +8003,17 @@ mod tests {
     }
 
     #[test]
+    fn tables_at_the_start_of_list_items_can_be_deleted() {
+        let mut e = editor_at("- | 1 |\n  |---|\n  | 2 |\n- B\n", 0, 0);
+        let start = tree_walk::first_leaf_path(&e.tdoc).unwrap();
+        e.set_cursor(DocumentPosition::at(start, 0));
+        assert!(matches!(e.current_block_type(), BlockType::Table { .. }));
+        e.insert_text("x").unwrap();
+        e.delete_forward().unwrap();
+        assert_eq!(md(&e), "- B");
+    }
+
+    #[test]
     fn deleting_across_the_start_of_a_table() {
         let table = DocumentPosition::at(TreePath::root(1), 0);
         let above = DocumentPosition::at(TreePath::root(0), 1);
