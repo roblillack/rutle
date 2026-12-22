@@ -716,6 +716,11 @@ pub struct Renderer {
     // `layout_leaves`. Precomputed at layout time because a bar's column depends on
     // the leaf's interleaved list nesting (see `quote_bar_positions`).
     layout_leaf_bars: Vec<Vec<i32>>,
+    // The edit revision `layout_leaves`/`layout_blocks` were projected at. The
+    // projection depends on the document alone, so a layout for another width
+    // or theme reuses it as long as the document hasn't been handed out for
+    // editing since — for a long document, a good part of a layout.
+    projected_revision: Option<u64>,
     layout_valid: bool,
     // Monotonic counter bumped every time mutable access to the editor is handed
     // out (i.e. on every potential document mutation). Consumers key derived,
@@ -765,6 +770,7 @@ impl Renderer {
             rule_layouts: Vec::new(),
             layout_leaves: Vec::new(),
             layout_blocks: Vec::new(),
+            projected_revision: None,
             layout_leaf_bars: Vec::new(),
             layout_valid: false,
             edit_revision: 0,
@@ -959,8 +965,14 @@ impl Renderer {
 
         // Project the authoritative tdoc tree into a flat list of leaves (in document
         // order) and a parallel list of renderable blocks. `block_index` on layout lines
-        // is an index into these vecs.
-        let (leaves, blocks) = {
+        // is an index into these vecs. Kept from the last layout while the document is
+        // unchanged (see `projected_revision`).
+        let (leaves, blocks) = if self.projected_revision == Some(self.edit_revision) {
+            (
+                std::mem::take(&mut self.layout_leaves),
+                std::mem::take(&mut self.layout_blocks),
+            )
+        } else {
             let tdoc = self.editor.document();
             let leaves = tree_walk::enumerate_leaves(tdoc);
             let blocks: Vec<Block> = leaves
@@ -1008,6 +1020,7 @@ impl Renderer {
 
         self.layout_leaves = leaves;
         self.layout_blocks = blocks;
+        self.projected_revision = Some(self.edit_revision);
         self.layout_leaf_bars = leaf_bars;
         self.layout_valid = true;
     }

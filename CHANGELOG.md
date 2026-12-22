@@ -10,6 +10,12 @@ While pre-1.0, the minor version is bumped for breaking changes.
 
 ## [Unreleased] - ReleaseDate
 
+### Changed
+
+- A layout for a new width or theme reuses the last layout's projection of the
+  document into leaves and blocks while the document is unchanged, so a long
+  document relayouts about 30% faster as its window is resized. (#15)
+
 ## [0.6.1] - 2026-09-05
 
 ### Fixed
