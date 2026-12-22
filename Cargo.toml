@@ -26,7 +26,7 @@ include = [
 ]
 
 [dependencies]
-tdoc = { version = "0.13.0-beta.2", default-features = false, features = ["markdown"] }
+tdoc = { version = "0.13.0-beta.3", default-features = false, features = ["markdown"] }
 unicode-segmentation = "1.10"
 
 [dev-dependencies]
@@ -50,7 +50,3 @@ pre-release-replacements = [
     { file = "CHANGELOG.md", search = "<!-- next-header -->", replace = "<!-- next-header -->\n\n## [Unreleased] - ReleaseDate", exactly = 1 },
     { file = "CHANGELOG.md", search = "<!-- next-url -->", replace = "<!-- next-url -->\n[Unreleased]: https://github.com/roblillack/rutle/compare/{{tag_name}}...HEAD", exactly = 1 },
 ]
-
-# Until there is a release of tdoc with https://github.com/roblillack/tdoc/pull/70.
-[patch.crates-io]
-tdoc = { git = "https://github.com/roblillack/tdoc", rev = "bcf98f7949801da5e7bb3dea89d1bff70a2ec887" }
