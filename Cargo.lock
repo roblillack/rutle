@@ -340,7 +340,7 @@ dependencies = [
 [[package]]
 name = "tdoc"
 version = "0.13.0-beta.1"
-source = "git+https://github.com/roblillack/tdoc?branch=heading-levels-and-code-languages#81506056b9fd01b7ad7b75b0a57571ded86465b3"
+source = "git+https://github.com/roblillack/tdoc?branch=table-alignment#4c9e471a33863b36627391400b54b305e5b94d08"
 dependencies = [
  "html-escape",
  "indexmap",
