@@ -18,6 +18,9 @@ While pre-1.0, the minor version is bumped for breaking changes.
 
 ### Changed
 
+- A layout cuts the runs it places out of their text rather than copying each
+  word into a string of its own, so laying a long document out again for a new
+  width allocates nothing per word: a third faster again on resize. (#17)
 - The words of a block are measured once and kept across layouts: a layout for
   a new width only places them again, so a long document relayouts about a
   third faster again as its window is resized. They are measured again when
