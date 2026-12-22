@@ -4392,9 +4392,9 @@ mod tests {
                         cells: r
                             .cells
                             .iter()
-                            .map(|c| TdocTableCell {
-                                is_header: c.is_header,
-                                content: inline_to_spans(&c.content),
+                            .map(|c| {
+                                TdocTableCell::new(c.is_header)
+                                    .with_content(inline_to_spans(&c.content))
                             })
                             .collect(),
                     })
