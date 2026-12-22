@@ -8,13 +8,14 @@
 // back to the leaf's inline spans (immutably and mutably) and provides
 // previous/next/first/last navigation that replaces the old flat `block_index ± 1`.
 
+use std::ops::Range;
 use tdoc::Document;
 use tdoc::inline::Span;
 use tdoc::paragraph::{ChecklistItem, DefinitionItem, Paragraph};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::inline_convert::{inline_to_spans, spans_to_inline};
-use super::structured_document::{BlockType, InlineContent, TableCell, TableRow};
+use super::structured_document::{BlockType, InlineContent, TableCell, TableRow, raw_unit_text};
 use super::tree_path::{DocumentPosition, PathSegment, TreePath};
 
 /// The intrinsic block kind of a leaf (independent of any list marker around it).
@@ -737,6 +738,10 @@ fn table_rows_at(doc: &Document, path: &TreePath) -> Vec<TableRow> {
 // ---- Plain text & offsets ---------------------------------------------------------
 
 fn span_plain_text(span: &Span, out: &mut String) {
+    if let Some(text) = raw_unit_text(span) {
+        out.push_str(&text);
+        return;
+    }
     out.push_str(&span.text);
     for child in &span.children {
         span_plain_text(child, out);
@@ -785,7 +790,7 @@ pub fn clamp_position(doc: &Document, pos: &DocumentPosition) -> DocumentPositio
         return DocumentPosition::start();
     };
     let text = leaf_plain_text(doc, &path);
-    let offset = grapheme_offset_at_or_before(&text, pos.offset);
+    let offset = grapheme_offset_at_or_before(&caret_offsets(doc, &path, &text), &text, pos.offset);
     DocumentPosition::at(path, offset)
 }
 
@@ -795,7 +800,7 @@ pub fn clamp_position_forward(doc: &Document, pos: &DocumentPosition) -> Documen
         return DocumentPosition::start();
     };
     let text = leaf_plain_text(doc, &path);
-    let offset = grapheme_offset_at_or_after(&text, pos.offset);
+    let offset = grapheme_offset_at_or_after(&caret_offsets(doc, &path, &text), &text, pos.offset);
     DocumentPosition::at(path, offset)
 }
 
@@ -805,7 +810,7 @@ pub fn previous_grapheme_position(doc: &Document, pos: &DocumentPosition) -> Doc
         return DocumentPosition::start();
     };
     let text = leaf_plain_text(doc, &path);
-    let offset = grapheme_offset_before(&text, pos.offset);
+    let offset = grapheme_offset_before(&caret_offsets(doc, &path, &text), &text, pos.offset);
     DocumentPosition::at(path, offset)
 }
 
@@ -815,8 +820,40 @@ pub fn next_grapheme_position(doc: &Document, pos: &DocumentPosition) -> Documen
         return DocumentPosition::start();
     };
     let text = leaf_plain_text(doc, &path);
-    let offset = grapheme_offset_after(&text, pos.offset);
+    let offset = grapheme_offset_after(&caret_offsets(doc, &path, &text), &text, pos.offset);
     DocumentPosition::at(path, offset)
+}
+
+/// The offsets in the text of a leaf that the caret can be at: all grapheme
+/// boundaries, except for those inside of a raw unit.
+fn caret_offsets(doc: &Document, path: &TreePath, text: &str) -> Vec<usize> {
+    fn collect_units(spans: &[Span], offset: &mut usize, units: &mut Vec<Range<usize>>) {
+        for span in spans {
+            if let Some(text) = raw_unit_text(span) {
+                units.push(*offset..*offset + text.len());
+                *offset += text.len();
+            } else {
+                *offset += span.text.len();
+                collect_units(&span.children, offset, units);
+            }
+        }
+    }
+
+    let mut units = Vec::new();
+    collect_units(
+        leaf_spans(doc, path).unwrap_or_default(),
+        &mut 0,
+        &mut units,
+    );
+    let mut boundaries = grapheme_boundaries(text);
+    if !units.is_empty() {
+        boundaries.retain(|offset| {
+            units
+                .iter()
+                .all(|unit| *offset <= unit.start || *offset >= unit.end)
+        });
+    }
+    boundaries
 }
 
 fn grapheme_boundaries(text: &str) -> Vec<usize> {
@@ -834,11 +871,10 @@ fn grapheme_boundaries(text: &str) -> Vec<usize> {
     boundaries
 }
 
-fn grapheme_offset_at_or_before(text: &str, offset: usize) -> usize {
-    let boundaries = grapheme_boundaries(text);
+fn grapheme_offset_at_or_before(boundaries: &[usize], text: &str, offset: usize) -> usize {
     let mut result = 0usize;
     let max_offset = offset.min(text.len());
-    for boundary in boundaries {
+    for &boundary in boundaries {
         if boundary > max_offset {
             break;
         }
@@ -847,10 +883,9 @@ fn grapheme_offset_at_or_before(text: &str, offset: usize) -> usize {
     result
 }
 
-fn grapheme_offset_at_or_after(text: &str, offset: usize) -> usize {
-    let boundaries = grapheme_boundaries(text);
+fn grapheme_offset_at_or_after(boundaries: &[usize], text: &str, offset: usize) -> usize {
     let max_offset = offset.min(text.len());
-    for boundary in boundaries {
+    for &boundary in boundaries {
         if boundary >= max_offset {
             return boundary;
         }
@@ -858,14 +893,13 @@ fn grapheme_offset_at_or_after(text: &str, offset: usize) -> usize {
     text.len()
 }
 
-fn grapheme_offset_before(text: &str, offset: usize) -> usize {
+fn grapheme_offset_before(boundaries: &[usize], text: &str, offset: usize) -> usize {
     if offset == 0 {
         return 0;
     }
-    let boundaries = grapheme_boundaries(text);
     let mut previous = 0usize;
     let max_offset = offset.min(text.len());
-    for boundary in boundaries {
+    for &boundary in boundaries {
         if boundary >= max_offset {
             if boundary == max_offset {
                 return previous;
@@ -877,10 +911,9 @@ fn grapheme_offset_before(text: &str, offset: usize) -> usize {
     previous
 }
 
-fn grapheme_offset_after(text: &str, offset: usize) -> usize {
-    let boundaries = grapheme_boundaries(text);
+fn grapheme_offset_after(boundaries: &[usize], text: &str, offset: usize) -> usize {
     let max_offset = offset.min(text.len());
-    for boundary in boundaries {
+    for &boundary in boundaries {
         if boundary > max_offset {
             return boundary;
         }

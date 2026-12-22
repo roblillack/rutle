@@ -154,6 +154,9 @@ fn runs_to_spans(runs: &[&TextRun], applied: u8) -> Vec<Span> {
 /// Emit the leaf spans for a fully-unwrapped run: a code span, or plain text
 /// with any embedded newlines split out (matching tdoc's representation).
 fn leaf_run_to_spans(run: &TextRun) -> Vec<Span> {
+    if let Some(span) = &run.raw {
+        return vec![(**span).clone()];
+    }
     if run.style.code {
         return vec![Span::new_styled(InlineStyle::Code).with_text(&run.text)];
     }
@@ -178,6 +181,11 @@ fn leaf_run_to_spans(run: &TextRun) -> Vec<Span> {
 }
 
 fn span_to_inline_internal(span: &Span, active: TextStyle, out: &mut Vec<InlineContent>) {
+    if let Some(run) = TextRun::from_raw_span(span, active) {
+        out.push(InlineContent::Text(run));
+        return;
+    }
+
     let mut style = active;
     match span.style {
         InlineStyle::Bold => style.bold = true,
@@ -272,6 +280,7 @@ fn append_text_run(out: &mut Vec<InlineContent>, text: String, style: TextStyle)
 
     if let Some(InlineContent::Text(run)) = out.last_mut()
         && run.style == style
+        && run.raw.is_none()
     {
         run.text.push_str(&text);
         return;

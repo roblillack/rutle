@@ -16,7 +16,7 @@ use super::reveal::{
     reveal_tag_to_remove, unwrap_links,
 };
 use super::structured_document::{
-    Block, BlockType, InlineContent, TextRun, TextStyle, normalize_plain_text,
+    Block, BlockType, InlineContent, TextRun, TextStyle, is_raw_block, normalize_plain_text,
 };
 use super::tree_edit;
 use super::tree_path::PathSegment;
@@ -24,7 +24,7 @@ use super::tree_path::{DocumentPosition, TreePath};
 use super::tree_walk::{self, LeafInfo};
 use std::time::{Duration, Instant};
 use tdoc::Document;
-use tdoc::inline::Span;
+use tdoc::inline::{InlineStyle, Span};
 use tdoc::paragraph::{ChecklistItem, Paragraph};
 
 /// Inline-style labels active at byte `offset` within a leaf's flat runs, outermost
@@ -47,7 +47,16 @@ fn inline_labels_at(
         };
         if in_run {
             return match item {
-                InlineContent::Text(run) => style_labels(run.style),
+                InlineContent::Text(run) => {
+                    let mut labels = style_labels(run.style);
+                    if let Some(span) = &run.raw {
+                        labels.push(match span.style {
+                            InlineStyle::Link => "Image",
+                            _ => "Markup",
+                        });
+                    }
+                    labels
+                }
                 InlineContent::Link { content, .. } => {
                     let mut labels = vec!["Link"];
                     let inner = inline_labels_at(content, offset - pos, affinity);
@@ -575,6 +584,35 @@ impl Editor {
         matches!(self.block_type_at(path), BlockType::HorizontalRule)
     }
 
+    /// Whether the leaf at `path` is a block of raw markup.
+    fn is_raw_block_leaf(&self, path: &TreePath) -> bool {
+        is_raw_block(&tree_walk::leaf_inline(&self.tdoc, path))
+    }
+
+    /// Whether two leaves have to stay apart, because one of them is a block of raw
+    /// markup, and the other one isn't empty.
+    fn is_unmergeable(&self, a: &TreePath, b: &TreePath) -> bool {
+        (self.is_raw_block_leaf(a) || self.is_raw_block_leaf(b))
+            && self.leaf_text_len(a) > 0
+            && self.leaf_text_len(b) > 0
+    }
+
+    /// Before inserting something with the caret at the edge of a block of raw
+    /// markup, move on to a new paragraph on that side of it.
+    fn leave_raw_block(&mut self) {
+        let path = self.cursor.path.clone();
+        if !self.is_raw_block_leaf(&path) {
+            return;
+        }
+        let before = self.cursor.offset == 0;
+        if let Some(new_path) =
+            tree_edit::split_leaf_continuation(&mut self.tdoc, &path, self.cursor.offset)
+        {
+            // When splitting at the start, it is the markup that moves.
+            self.cursor = DocumentPosition::at(if before { path } else { new_path }, 0);
+        }
+    }
+
     /// Edit the inline runs of the leaf at `path` in place. The closure receives the
     /// leaf's content as flat runs; the result is written back as spans. No-op (and the
     /// closure still runs on a throwaway copy) for tables / invalid paths.
@@ -823,6 +861,7 @@ impl Editor {
             self.delete_selection()?;
         }
 
+        self.leave_raw_block();
         let path = self.cursor.path.clone();
         // Tables are read-only.
         if self.is_atomic_leaf(&path) {
@@ -850,6 +889,7 @@ impl Editor {
             self.delete_selection()?;
         }
 
+        self.leave_raw_block();
         let path = self.cursor.path.clone();
         if self.is_atomic_leaf(&path) {
             return Ok(());
@@ -1098,6 +1138,12 @@ impl Editor {
             if self.cursor_is_list_item() && self.cursor_list_depth() > 0 {
                 return self.outdent_list_item();
             }
+            if let Some(prev) = tree_walk::prev_leaf_path(&self.tdoc, &path)
+                && self.is_unmergeable(&prev, &path)
+            {
+                self.cursor = DocumentPosition::at(prev.clone(), self.leaf_text_len(&prev));
+                return Ok(());
+            }
             if let Some((pos_path, pos_off)) = tree_edit::merge_with_previous(&mut self.tdoc, &path)
             {
                 self.cursor = DocumentPosition::at(pos_path, pos_off);
@@ -1195,6 +1241,7 @@ impl Editor {
             // Merge the following leaf into this one (cursor stays at the join point).
             if let Some(next_path) = tree_walk::next_leaf_path(&self.tdoc, &path)
                 && !self.is_atomic_leaf(&next_path)
+                && !self.is_unmergeable(&path, &next_path)
             {
                 tree_edit::merge_with_previous(&mut self.tdoc, &next_path);
                 self.cursor = DocumentPosition::at(path, len);
@@ -1739,6 +1786,7 @@ impl Editor {
         if self.selection.is_some() {
             self.delete_selection()?;
         }
+        self.leave_raw_block();
         let path = self.cursor.path.clone();
         if self.is_atomic_leaf(&path) {
             return Ok(());
@@ -3708,12 +3756,24 @@ fn insert_into_content(
         return;
     }
     match &mut content[idx] {
+        InlineContent::Text(run) if run.raw.is_some() => {
+            // Next to the raw unit, never into it.
+            let style = run.style;
+            let idx = if content_offset == 0 { idx } else { idx + 1 };
+            match content.get_mut(idx) {
+                Some(InlineContent::Text(next)) if next.raw.is_none() && content_offset > 0 => {
+                    next.insert_text(0, text)
+                }
+                _ => content.insert(idx, InlineContent::Text(TextRun::new(text, style))),
+            }
+        }
         InlineContent::Text(run) => run.insert_text(content_offset, text),
         InlineContent::Link { content: inner, .. } => {
             let link_len: usize = inner.iter().map(|c| c.text_len()).sum();
             if content_offset == 0 {
                 if idx > 0
                     && let InlineContent::Text(prev) = &mut content[idx - 1]
+                    && prev.raw.is_none()
                 {
                     let prev_len = prev.len();
                     prev.insert_text(prev_len, text);
@@ -3723,20 +3783,14 @@ fn insert_into_content(
             } else if content_offset >= link_len {
                 if idx + 1 < content.len()
                     && let InlineContent::Text(next) = &mut content[idx + 1]
+                    && next.raw.is_none()
                 {
                     next.insert_text(0, text);
                 } else {
                     content.insert(idx + 1, InlineContent::Text(TextRun::plain(text)));
                 }
             } else {
-                let (inner_idx, inner_off) = find_content_at_offset(inner, content_offset);
-                if inner_idx >= inner.len() {
-                    inner.push(InlineContent::Text(TextRun::plain(text)));
-                } else if let InlineContent::Text(run) = &mut inner[inner_idx] {
-                    run.insert_text(inner_off, text);
-                } else {
-                    inner.insert(inner_idx, InlineContent::Text(TextRun::plain(text)));
-                }
+                insert_into_content(inner, content_offset, text, false);
             }
         }
         InlineContent::HardBreak => {
@@ -3744,6 +3798,7 @@ fn insert_into_content(
                 content.insert(idx, InlineContent::Text(TextRun::plain(text)));
             } else if idx + 1 < content.len()
                 && let InlineContent::Text(run) = &mut content[idx + 1]
+                && run.raw.is_none()
             {
                 run.insert_text(0, text);
             } else {
@@ -3808,6 +3863,7 @@ fn split_content_for_style(
             selected.push(item.clone());
         } else {
             match item {
+                InlineContent::Text(run) if run.raw.is_some() => selected.push(item.clone()),
                 InlineContent::Text(run) => {
                     let text = &run.text;
                     let sel_start_in_run = start_offset.saturating_sub(item_start);
@@ -7485,13 +7541,16 @@ mod tests {
             }
             other => panic!("expected a single link, got {:?}", other),
         }
-        // Highlight "Status" (6..12) inside the link — applies cleanly, link intact.
+        // Highlighting "Status" (6..12) applies to all of the image: it is a raw unit.
         e.set_selection(
             DocumentPosition::at(TreePath::root(0), 6),
             DocumentPosition::at(TreePath::root(0), 12),
         );
         e.toggle_highlight().unwrap();
-        assert_eq!(md(&e), "[Build <mark>Status</mark>](https://x/actions)");
+        assert_eq!(
+            md(&e),
+            "[<mark>![Build Status](https://x/badge.svg)</mark>](https://x/actions)"
+        );
     }
 
     // ----- Horizontal rules ----------------------------------------------------------

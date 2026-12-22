@@ -12,6 +12,12 @@ While pre-1.0, the minor version is bumped for breaking changes.
 
 ### Added
 
+- Markup that `tdoc` has no equivalent for survives editing. Images, HTML tags,
+  comments, footnote references and blocks of HTML in Markdown documents are *raw
+  units* now: the caret steps over them, and they can be selected, styled and
+  deleted, but only as a whole. Typing next to a block of HTML starts a new
+  paragraph. Images are drawn in the color of links, everything else in
+  `Theme::raw_color`. (#19)
 - `Renderer::position_content_y(&pos)`: the content-space y and height of the
   visual line holding a position, without moving the cursor there — the
   counterpart of `xy_to_position`, for keeping the place shown in view as the
@@ -22,6 +28,11 @@ While pre-1.0, the minor version is bumped for breaking changes.
 
 ### Changed
 
+- **Breaking:** the `tdoc` dependency is now `0.13`. (#19)
+- **Breaking:** `TextRun` gained the field `raw`, and `Theme` the field
+  `raw_color`. (#19)
+- **Breaking:** images in Markdown documents are no longer links in the editor.
+  (#19)
 - A layout cuts the runs it places out of their text rather than copying each
   word into a string of its own, so laying a long document out again for a new
   width allocates nothing per word: a third faster again on resize. (#17)
