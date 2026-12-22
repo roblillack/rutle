@@ -16,6 +16,8 @@ use crate::render_context::FontType;
 use crate::render_context::RenderContext;
 use crate::render_context::{RevealTag, RevealTagKind};
 use crate::theme::{FontSettings, Theme};
+use std::fmt;
+use std::sync::Arc;
 
 /// A search match in the document
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,7 +106,7 @@ fn push_line(
 
 /// Build a [`VisualRun`] for content text with the given resolved style.
 fn run_from_style(
-    text: String,
+    text: RunText,
     x: i32,
     width: i32,
     char_range: (usize, usize),
@@ -152,7 +154,8 @@ fn push_token_wrapped(
     width: i32,
     line_height: i32,
     break_long_words: bool,
-    text: &str,
+    source: &Arc<str>,
+    range: std::ops::Range<usize>,
     (token_width, fit_width): (i32, i32),
     char_base: usize,
     inline_index: usize,
@@ -160,6 +163,10 @@ fn push_token_wrapped(
     style: ResolvedRunStyle,
 ) {
     let (font, fstyle, size) = (style.font_type, style.font_style, style.font_size);
+    let offset = range.start;
+    let text = &source[range];
+    // The part of the token from byte `from` to `to`, as the text of a run.
+    let cut = |from: usize, to: usize| RunText::slice(source, offset + from..offset + to);
 
     let must_break = break_long_words && width > 0 && token_width > width;
     if !must_break {
@@ -178,7 +185,7 @@ fn push_token_wrapped(
             *current_y += line_height;
         }
         current_line.push(run_from_style(
-            text.to_string(),
+            cut(0, text.len()),
             *current_x,
             token_width,
             (char_base, char_base + text.len()),
@@ -222,7 +229,7 @@ fn push_token_wrapped(
             let chunk = &text[seg_start..fit_end];
             let w = ctx.text_width(chunk, font, fstyle, size) as i32;
             current_line.push(run_from_style(
-                chunk.to_string(),
+                cut(seg_start, fit_end),
                 *current_x,
                 w,
                 (char_base + seg_start, char_base + fit_end),
@@ -240,7 +247,7 @@ fn push_token_wrapped(
             let chunk = &text[seg_start..cand_end];
             let w = ctx.text_width(chunk, font, fstyle, size) as i32;
             current_line.push(run_from_style(
-                chunk.to_string(),
+                cut(seg_start, cand_end),
                 *current_x,
                 w,
                 (char_base + seg_start, char_base + cand_end),
@@ -311,6 +318,8 @@ struct MeasuredToken {
 /// any of it, so a run is measured once and laid out at any width from this.
 #[derive(Clone, Copy, Debug)]
 struct MeasuredText<'a> {
+    /// The run's text, which the runs laid out of it are cut from.
+    source: &'a Arc<str>,
     /// The whitespace the run starts with: where it ends, and its width.
     leading: Option<(usize, i32)>,
     tokens: &'a [MeasuredToken],
@@ -383,6 +392,8 @@ struct MeasuredRun {
     defer_trailing_space: bool,
     /// Measured as one token, not split into words: a link set flat.
     whole: bool,
+    /// The run's text, shared by the runs a layout cuts from it.
+    source: Arc<str>,
     leading: Option<(usize, i32)>,
     /// Its words, in [`BlockMeasures::tokens`].
     tokens: std::ops::Range<usize>,
@@ -428,7 +439,7 @@ impl RunCache<'_> {
         self.find_or_measure(ctx, text, char_base, style, defer_trailing_space, false)
     }
 
-    /// The widths of `text`, the run starting at `char_base` in its leaf, as one
+    /// `text`, the run starting at `char_base` in its leaf, measured as one
     /// token (see [`measure_token`]): as measured before, or now.
     fn measured_token(
         &mut self,
@@ -437,10 +448,8 @@ impl RunCache<'_> {
         char_base: usize,
         style: &ResolvedRunStyle,
         defer_trailing_space: bool,
-    ) -> (i32, i32) {
+    ) -> MeasuredText<'_> {
         self.find_or_measure(ctx, text, char_base, style, defer_trailing_space, true)
-            .tokens[0]
-            .widths
     }
 
     fn find_or_measure(
@@ -490,6 +499,7 @@ impl RunCache<'_> {
                 font,
                 defer_trailing_space,
                 whole,
+                source: Arc::from(text),
                 leading,
                 tokens: start..block.tokens.len(),
             });
@@ -498,6 +508,7 @@ impl RunCache<'_> {
         self.next = index + 1;
         let run = &block.runs[index];
         MeasuredText {
+            source: &run.source,
             leading: run.leading,
             tokens: &block.tokens[run.tokens.clone()],
         }
@@ -523,7 +534,6 @@ fn layout_styled_text(
     width: i32,
     line_height: i32,
     break_long_words: bool,
-    text: &str,
     measured: MeasuredText<'_>,
     char_base: usize,
     inline_index: usize,
@@ -532,7 +542,7 @@ fn layout_styled_text(
 ) {
     if let Some((space_end, space_width)) = measured.leading {
         current_line.push(VisualRun {
-            text: text[..space_end].to_string(),
+            text: RunText::slice(measured.source, 0..space_end),
             x: *current_x,
             width: space_width,
             font_type: style.font_type,
@@ -564,7 +574,8 @@ fn layout_styled_text(
             width,
             line_height,
             break_long_words,
-            &text[start..end],
+            measured.source,
+            start..end,
             token.widths,
             char_base + start,
             inline_index,
@@ -650,7 +661,7 @@ fn push_reveal_tag(
         *current_y += line_height;
     }
     current_line.push(VisualRun {
-        text: label.to_string(),
+        text: label.into(),
         x: *current_x,
         width: tag_width,
         font_type: style.font_type,
@@ -807,11 +818,62 @@ struct ChecklistVisual {
     box_size: i32,
 }
 
+/// The text of a [`VisualRun`]: a slice of the text it was cut from, which
+/// all the runs cut from one text share. A layout places a run for every word,
+/// and copying each word into a string of its own — and freeing them all at the
+/// next layout — was most of the work of laying a long document out again.
+#[derive(Clone)]
+struct RunText {
+    source: Arc<str>,
+    start: u32,
+    end: u32,
+}
+
+impl RunText {
+    /// The `range` of `source`.
+    fn slice(source: &Arc<str>, range: std::ops::Range<usize>) -> Self {
+        debug_assert!(source.is_char_boundary(range.start) && source.is_char_boundary(range.end));
+        RunText {
+            source: Arc::clone(source),
+            start: range.start as u32,
+            end: range.end as u32,
+        }
+    }
+}
+
+impl std::ops::Deref for RunText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.source[self.start as usize..self.end as usize]
+    }
+}
+
+impl From<String> for RunText {
+    fn from(text: String) -> Self {
+        let source: Arc<str> = text.into();
+        let end = source.len();
+        RunText::slice(&source, 0..end)
+    }
+}
+
+impl From<&str> for RunText {
+    fn from(text: &str) -> Self {
+        RunText::slice(&Arc::from(text), 0..text.len())
+    }
+}
+
+impl fmt::Debug for RunText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
+    }
+}
+
 /// A visual run of text with styling
 #[derive(Debug, Clone)]
 struct VisualRun {
     /// Display text
-    text: String,
+    text: RunText,
     /// X position
     x: i32,
     /// Width of the text
@@ -1977,7 +2039,7 @@ impl Renderer {
                     let char_start = offset;
                     let char_end = offset + line_len;
                     let runs = vec![VisualRun {
-                        text: (*line).to_string(),
+                        text: (*line).into(),
                         x: code_start_x,
                         width: line_width,
                         font_type: f.font_type,
@@ -2146,7 +2208,7 @@ impl Renderer {
                 let label_x = start_x + label_left_pad;
                 let marker_run =
                     |text: String, x: i32, width: i32, color: u32, style: FontStyle| VisualRun {
-                        text,
+                        text: text.into(),
                         x,
                         width,
                         font_type: plain.font_type,
@@ -2781,7 +2843,6 @@ impl Renderer {
                         width,
                         line_height,
                         break_long_words,
-                        &run.text,
                         measured,
                         char_offset,
                         inline_idx,
@@ -2860,7 +2921,6 @@ impl Renderer {
                                 width,
                                 line_height,
                                 break_long_words,
-                                &inner_text,
                                 measured,
                                 char_offset,
                                 inline_idx,
@@ -2877,7 +2937,7 @@ impl Renderer {
                             .map(|c| c.to_plain_text())
                             .collect::<String>();
 
-                        let widths = cache.measured_token(
+                        let measured = cache.measured_token(
                             ctx,
                             &text,
                             char_offset,
@@ -2896,8 +2956,9 @@ impl Renderer {
                             width,
                             line_height,
                             break_long_words,
-                            &text,
-                            widths,
+                            measured.source,
+                            0..text.len(),
+                            measured.tokens[0].widths,
                             char_offset,
                             inline_idx,
                             block_idx,
@@ -4840,7 +4901,7 @@ mod tests {
             .runs
             .iter()
             .filter(|r| r.reveal_tag.is_some())
-            .map(|r| (r.text.clone(), r.width))
+            .map(|r| (r.text.to_string(), r.width))
             .collect()
     }
 
@@ -5152,14 +5213,18 @@ mod tests {
             display
                 .layout_lines
                 .iter()
-                .map(|l| l.runs.iter().map(|r| r.text.clone()).collect::<String>())
+                .map(|l| l
+                    .runs
+                    .iter()
+                    .map(|r| r.text.to_string())
+                    .collect::<String>())
                 .collect::<Vec<_>>()
         );
         let text_of = |i: usize| -> String {
             display.layout_lines[i]
                 .runs
                 .iter()
-                .map(|r| r.text.clone())
+                .map(|r| r.text.to_string())
                 .collect()
         };
         assert_eq!(text_of(0), "• ");
