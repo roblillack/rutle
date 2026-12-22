@@ -107,6 +107,32 @@ struct AlertBar {
     color: u32,
 }
 
+/// How far a leaf and what is around it are indented, relative to the content.
+#[derive(Debug)]
+struct Indentation {
+    /// Where the innermost quote or alert around the leaf starts, without its lists.
+    start_x: i32,
+    /// Where the marker of the innermost list goes, if there is one inside that quote.
+    label_x: i32,
+    /// Where the text of the leaf starts.
+    interior_x: i32,
+    /// The bars of the quotes around it, outermost first.
+    bars: Vec<i32>,
+    /// Where the markers in [`LeafInfo::quote_markers`] go, and the bar next to each.
+    quote_markers: Vec<(i32, usize)>,
+}
+
+/// The marker of a list item that starts with a quote. It isn't a part of the first line
+/// of the quote, which can be below the title of an alert.
+#[derive(Clone, Debug, PartialEq)]
+struct QuoteMarker {
+    block_index: usize,
+    /// Which of the bars it is in front of, starting with the outermost one.
+    level: usize,
+    x: i32,
+    text: String,
+}
+
 /// The title above the first leaf of an alert. It is not part of the text, so the caret
 /// can't get there. Relative to the content.
 #[derive(Clone, Debug, PartialEq)]
@@ -1050,11 +1076,12 @@ pub struct Renderer {
     // The x-position (relative to `self.x`) of each enclosing quote bar for every
     // leaf, outermost→innermost; empty for leaves outside a quote. Parallel to
     // `layout_leaves`. Precomputed at layout time because a bar's column depends on
-    // the leaf's interleaved list nesting (see `quote_bar_positions`).
+    // the leaf's interleaved list nesting (see `indentation`).
     layout_leaf_bars: Vec<Vec<i32>>,
     // The alerts around each leaf, outer ones first. They have a bar in `layout_leaf_bars`.
     layout_leaf_alerts: Vec<Vec<AlertBar>>,
     alert_titles: Vec<AlertTitle>,
+    quote_markers: Vec<QuoteMarker>,
     // The edit revision `layout_leaves`/`layout_blocks` were projected at. The
     // projection depends on the document alone, so a layout for another width
     // or theme reuses it as long as the document hasn't been handed out for
@@ -1122,6 +1149,7 @@ impl Renderer {
             layout_leaf_bars: Vec::new(),
             layout_leaf_alerts: Vec::new(),
             alert_titles: Vec::new(),
+            quote_markers: Vec::new(),
             layout_valid: false,
             edit_revision: 0,
             scroll_offset: 0,
@@ -1324,6 +1352,7 @@ impl Renderer {
         self.table_layouts.clear();
         self.rule_layouts.clear();
         self.alert_titles.clear();
+        self.quote_markers.clear();
 
         let content_width =
             self.w - 2 * self.theme.padding_horizontal - self.theme.wrap_width_reduction;
@@ -1363,7 +1392,20 @@ impl Renderer {
         // Precompute the quote-bar columns for every leaf; `draw()` only reads them.
         let mut leaf_bars = Vec::with_capacity(blocks.len());
         for block_idx in 0..blocks.len() {
-            leaf_bars.push(self.quote_bar_positions(&leaves, block_idx, ctx));
+            let indentation = self.indentation(&leaves, block_idx, ctx);
+            leaf_bars.push(indentation.bars);
+            let markers = leaves[block_idx].quote_markers.iter();
+            for ((_, marker), (x, level)) in markers.zip(indentation.quote_markers) {
+                self.quote_markers.push(QuoteMarker {
+                    block_index: block_idx,
+                    level,
+                    x,
+                    text: match marker.ordinal {
+                        Some(number) => format!("{number}. "),
+                        None => "• ".to_string(),
+                    },
+                });
+            }
         }
         let leaf_alerts: Vec<Vec<AlertBar>> =
             leaves.iter().map(|info| self.alerts_around(info)).collect();
@@ -1413,9 +1455,6 @@ impl Renderer {
                 &blocks,
                 &leaves,
                 block_idx,
-                leaves[block_idx].quote_depth,
-                leaves[block_idx].list_levels,
-                leaves[block_idx].definition_depth,
                 current_y,
                 content_width,
                 ctx,
@@ -1993,29 +2032,31 @@ impl Renderer {
         self.record_preferred_pos(new_pos);
     }
 
-    /// The largest displayed number in the ordered list the item at `idx` belongs to.
+    /// The largest displayed number in the ordered list that is `level` lists deep and has an
+    /// item starting at `idx`.
     /// Walks siblings at the same list level, skipping continuation paragraphs and nested
     /// content (which would otherwise break a naive contiguous-block run) and stopping at
     /// the list's boundary (a shallower level or a different list at the same level).
-    fn ordered_run_max_number(&self, leaves: &[tree_walk::LeafInfo], idx: usize) -> u64 {
-        let level = leaves[idx].list_levels;
+    fn ordered_run_max_number(
+        &self,
+        leaves: &[tree_walk::LeafInfo],
+        idx: usize,
+        level: usize,
+    ) -> u64 {
         let number = |marker: &tree_walk::ListMarker| marker.ordinal.unwrap_or(1);
-        let mut max_num = leaves[idx].marker.as_ref().map_or(1, number);
+        let mut max_num = leaves[idx].marker_at(level).map_or(1, number);
         let visit = |j: usize, max_num: &mut u64| -> bool {
             let lj = leaves[j].list_levels;
             if lj < level {
                 return false; // left this list level → stop
             }
-            if lj > level {
-                return true; // nested content → skip, keep scanning
-            }
-            match &leaves[j].marker {
+            match leaves[j].marker_at(level) {
                 Some(marker) if marker.ordered => {
                     *max_num = (*max_num).max(number(marker));
                     true
                 }
                 Some(_) => false, // a different list at this level → stop
-                None => true,     // same-level continuation → skip
+                None => true,     // continuation or nested content → skip
             }
         };
         for j in (idx + 1)..leaves.len() {
@@ -2031,16 +2072,17 @@ impl Renderer {
         max_num
     }
 
-    /// The marker "slot" width for the list item at `idx` (a bullet, the widest `N. ` in an
+    /// The marker "slot" width for the list item that starts at `idx`, `level` lists deep (a bullet, the widest `N. ` in an
     /// ordered list, or a checkbox), used to align both the marker and the item's content.
     fn list_marker_pad_width(
         &self,
         leaves: &[tree_walk::LeafInfo],
         idx: usize,
+        level: usize,
         ctx: &mut dyn RenderContext,
     ) -> i32 {
         let pf = self.theme.plain_text;
-        match &leaves[idx].marker {
+        match leaves[idx].marker_at(level) {
             Some(marker) if marker.checkbox.is_some() => {
                 if self.theme.checkbox_text {
                     ctx.text_width("[ ] ", pf.font_type, pf.font_style, pf.font_size) as i32
@@ -2058,7 +2100,7 @@ impl Renderer {
                 }
             }
             Some(marker) if marker.ordered => {
-                let max_num = self.ordered_run_max_number(leaves, idx);
+                let max_num = self.ordered_run_max_number(leaves, idx, level);
                 ctx.text_width(
                     &format!("{}. ", max_num),
                     pf.font_type,
@@ -2070,90 +2112,95 @@ impl Renderer {
         }
     }
 
-    /// The marker width of the list item that governs the content at `block_idx` (the item
+    /// The marker width of the list item, `level` lists deep, that governs the content at
+    /// `block_idx` (the item
     /// whose text this continuation paragraph / nested content should align under). Falls
     /// back to a bullet width if no governing item is found.
     fn governing_marker_pad_width(
         &self,
         leaves: &[tree_walk::LeafInfo],
         block_idx: usize,
+        level: usize,
         ctx: &mut dyn RenderContext,
     ) -> i32 {
-        let level = leaves[block_idx].list_levels;
         for j in (0..=block_idx).rev() {
-            let lj = leaves[j].list_levels;
-            if lj < level {
+            if leaves[j].list_levels < level {
                 break;
             }
-            if lj > level {
-                continue; // nested content → skip past it
-            }
-            if leaves[j].marker.is_some() {
-                return self.list_marker_pad_width(leaves, j, ctx);
+            if leaves[j].marker_at(level).is_some() {
+                return self.list_marker_pad_width(leaves, j, level, ctx);
             }
         }
         let pf = self.theme.plain_text;
         ctx.text_width("• ", pf.font_type, pf.font_style, pf.font_size) as i32
     }
 
-    /// The x-position (relative to `self.x`) of each quote bar enclosing the leaf at
-    /// `block_idx`, ordered outermost→innermost; empty when the leaf is not quoted.
+    /// Where the leaf at `block_idx`, the bars of the quotes around it, and the markers in
+    /// front of those go.
     ///
     /// The flat `quote_depth`/`list_levels` counts drop the *order* in which quotes and
-    /// lists nest, but the tree path preserves it. Walking the path, each quote bar is
-    /// placed at the left edge of the region it opens — so a quote nested inside a list
-    /// item's content (Quote > List > Quote) gets its bar shifted right to line up with
-    /// that content, instead of hugging the outer bar. The running offset mirrors the
-    /// content indent math in `layout_block` (quote levels add `quote_indent`; list
-    /// levels add the same `font + step*(n-1) + marker` used for `interior_x`), so the
-    /// innermost bar lands exactly one `quote_indent` left of the leaf's text.
-    fn quote_bar_positions(
+    /// lists nest, but the tree path preserves it. A quote inside of a list item is as far
+    /// to the right as the text of that item, whose indentation depends on the marker, and a
+    /// list inside of a quote starts anew.
+    ///
+    /// One base em plus a step per nesting level comes in front of each marker. The step is
+    /// at least `list_indent`, so a cell backend (font_size == 0) still indents nested
+    /// levels while the GUI keeps its one-em-per-level pixel metrics.
+    fn indentation(
         &self,
         leaves: &[tree_walk::LeafInfo],
         block_idx: usize,
         ctx: &mut dyn RenderContext,
-    ) -> Vec<i32> {
+    ) -> Indentation {
         let info = &leaves[block_idx];
-        if info.quote_depth == 0 {
-            return Vec::new();
-        }
-        let pf = self.theme.plain_text;
-        let font = pf.font_size as i32;
+        let font = self.theme.plain_text.font_size as i32;
         let step = font.max(self.theme.list_indent);
-        let marker_w = self.governing_marker_pad_width(leaves, block_idx, ctx);
-        // Indent contributed by `l` enclosing list levels, matching `interior_x`.
-        let list_part = |l: i32| {
-            if l <= 0 {
-                0
-            } else {
-                font + step * (l - 1) + marker_w
-            }
-        };
-
-        let mut quotes = 0i32;
-        let mut lists = 0i32;
-        let mut defs = 0i32;
+        let mut x = self.theme.padding_horizontal;
+        // How many lists there are around the current level, and since the last quote.
+        let (mut level, mut lists) = (0, 0);
         let mut bars = Vec::with_capacity(info.quote_depth);
+        let mut quote_markers = Vec::new();
         for seg in info.path.segments() {
             match seg {
                 PathSegment::QuoteChild(_) => {
-                    bars.push(
-                        self.theme.padding_horizontal
-                            + quotes * self.theme.quote_indent
-                            + list_part(lists)
-                            + defs * self.theme.definition_indent
-                            + self.theme.quote_bar_offset,
-                    );
-                    quotes += 1;
+                    if lists > 0 {
+                        x += font + step * (lists - 1);
+                        if info.quote_markers.iter().any(|marker| marker.0 == level) {
+                            quote_markers.push((x, bars.len()));
+                        }
+                        x += self.governing_marker_pad_width(leaves, block_idx, level, ctx);
+                        lists = 0;
+                    }
+                    bars.push(x + self.theme.quote_bar_offset);
+                    x += self.theme.quote_indent;
                 }
-                PathSegment::ListEntry { .. } | PathSegment::ChecklistItem(_) => lists += 1,
+                PathSegment::ListEntry { .. } | PathSegment::ChecklistItem(_) => {
+                    level += 1;
+                    lists += 1;
+                }
                 // A definition body indents its contents; a term does not (it heads
                 // the body rather than sitting inside it), matching `definition_depth`.
-                PathSegment::DefinitionPara { .. } => defs += 1,
+                PathSegment::DefinitionPara { .. } => x += self.theme.definition_indent,
                 PathSegment::Paragraph(_) | PathSegment::DefinitionTerm { .. } => {}
             }
         }
-        bars
+        let label_x = x + if lists > 0 {
+            font + step * (lists - 1)
+        } else {
+            0
+        };
+        let marker_width = if lists > 0 {
+            self.governing_marker_pad_width(leaves, block_idx, level, ctx)
+        } else {
+            0
+        };
+        Indentation {
+            start_x: x,
+            label_x,
+            interior_x: label_x + marker_width,
+            bars,
+            quote_markers,
+        }
     }
 
     /// Vertical gap to leave *below* the in-list block at `block_idx` (i.e. before
@@ -2186,8 +2233,7 @@ impl Renderer {
 
     /// Layout a single block. `blocks`/`leaves` are the full frame slices (for sibling
     /// scans such as ordered-list run detection); `block_idx` indexes them.
-    /// `quote_depth`/`list_levels`/`definition_depth` come from the leaf and drive
-    /// indentation independently of the (flat) block type.
+    /// See [`Self::indentation`] for where it goes.
     #[allow(clippy::too_many_arguments)]
     fn layout_block(
         &mut self,
@@ -2195,41 +2241,23 @@ impl Renderer {
         blocks: &[Block],
         leaves: &[tree_walk::LeafInfo],
         block_idx: usize,
-        quote_depth: usize,
-        list_levels: usize,
-        definition_depth: usize,
         y: i32,
         width: i32,
         ctx: &mut dyn RenderContext,
     ) -> i32 {
-        // Indentation is driven by the leaf's tree depths, not its (flat) block type: a
+        // Indentation is driven by the leaf's place in the tree, not its (flat) block type: a
         // continuation paragraph, code block, or list item nested inside a quote keeps both
         // its quote indent and its list indent even though its `BlockType` records only one.
-        // A definition body indents the same way, so a heading or nested list inside a
-        // `<dd>` sits under its term just as a plain paragraph does.
-        let quote_indent = quote_depth as i32 * self.theme.quote_indent;
-        let definition_indent = definition_depth as i32 * self.theme.definition_indent;
-        let start_x = self.theme.padding_horizontal + quote_indent + definition_indent;
+        let list_levels = leaves[block_idx].list_levels;
+        let Indentation {
+            start_x,
+            label_x,
+            interior_x,
+            ..
+        } = self.indentation(leaves, block_idx, ctx);
         let full_width = width;
-        let width = width - quote_indent - definition_indent;
+        let width = width - (start_x - self.theme.padding_horizontal);
         let default_line_height = self.theme.line_height;
-
-        // Content that lives inside a list but is not itself a marker line (continuation
-        // paragraphs, code blocks, nested quote text) aligns with the list item's content.
-        let interior_x = if list_levels > 0 {
-            let pf = self.theme.plain_text;
-            // Align continuation content (paragraphs, code, nested quotes) with its list
-            // item's text — i.e. past the item's *actual* marker (a wide `10. ` number, a
-            // bullet, a checkbox), not a hardcoded bullet width. One base em plus a
-            // per-nesting-level step; the step is at least `list_indent`, so a cell backend
-            // (font_size == 0) still indents nested levels while the GUI keeps its
-            // one-em-per-level pixel metrics.
-            let step = (pf.font_size as i32).max(self.theme.list_indent);
-            let marker_w = self.governing_marker_pad_width(leaves, block_idx, ctx);
-            start_x + pf.font_size as i32 + step * (list_levels as i32 - 1) + marker_w
-        } else {
-            start_x
-        };
         let interior_width = width - (interior_x - start_x);
 
         match &block.block_type {
@@ -2398,15 +2426,9 @@ impl Renderer {
                 ordered,
                 number,
                 checkbox,
-                depth,
+                ..
             } => {
                 let plain_font = self.theme.plain_text;
-
-                // Base indent (one em) before the label, plus a per-nesting-level step.
-                // The step is at least `list_indent`, so a cell backend (font_size == 0)
-                // still indents nested items; depth 0 keeps the original flat-list metrics.
-                let step = (plain_font.font_size as i32).max(self.theme.list_indent);
-                let label_left_pad = plain_font.font_size as i32 + step * (*depth as i32);
 
                 let mut checklist_visual: Option<ChecklistVisual> = None;
 
@@ -2423,7 +2445,7 @@ impl Renderer {
                             plain_font.font_style,
                             plain_font.font_size,
                         ) as i32;
-                        let content_start_x = start_x + label_left_pad + w;
+                        let content_start_x = label_x + w;
                         (marker.to_string(), w, content_start_x)
                     } else {
                         let mut marker_box_size = (plain_font.font_size as i32).saturating_sub(4);
@@ -2445,7 +2467,7 @@ impl Renderer {
                         }
 
                         let label_pad_width = marker_box_size + space_width;
-                        let content_start_x = start_x + label_left_pad + label_pad_width;
+                        let content_start_x = label_x + label_pad_width;
 
                         checklist_visual = Some(ChecklistVisual {
                             checked: *checked,
@@ -2458,7 +2480,7 @@ impl Renderer {
                     // Pad all items to the width of the list's largest number so their text
                     // aligns; the run spans the whole list, skipping continuation paragraphs
                     // and nested content that would otherwise split a naive block run.
-                    let max_num = self.ordered_run_max_number(leaves, block_idx);
+                    let max_num = self.ordered_run_max_number(leaves, block_idx, list_levels);
                     let label_pad_width = ctx.text_width(
                         &format!("{}. ", max_num),
                         plain_font.font_type,
@@ -2466,7 +2488,7 @@ impl Renderer {
                         plain_font.font_size,
                     ) as i32;
                     let label_text = format!("{}. ", number.unwrap_or(1));
-                    let content_start_x = start_x + label_left_pad + label_pad_width;
+                    let content_start_x = label_x + label_pad_width;
 
                     (label_text, label_pad_width, content_start_x)
                 } else {
@@ -2478,7 +2500,7 @@ impl Renderer {
                         plain_font.font_style,
                         plain_font.font_size,
                     ) as i32;
-                    let content_start_x = start_x + label_left_pad + bullet_width;
+                    let content_start_x = label_x + bullet_width;
                     (bullet_text, bullet_width, content_start_x)
                 };
 
@@ -2487,7 +2509,6 @@ impl Renderer {
                 // no-op for the GUI (defaults to plain text) but tinted gray by a
                 // cell backend to match classic Pure's faint markers.
                 let plain = self.theme.plain_text;
-                let label_x = start_x + label_left_pad;
                 let marker_run =
                     |text: String, x: i32, width: i32, color: u32, style: FontStyle| VisualRun {
                         text: text.into(),
@@ -2647,9 +2668,6 @@ impl Renderer {
                         blocks,
                         leaves,
                         block_idx,
-                        quote_depth,
-                        list_levels,
-                        definition_depth,
                         y,
                         full_width,
                         ctx,
@@ -3675,6 +3693,27 @@ impl Renderer {
         }
     }
 
+    /// Draw the markers of list items that start with a quote or alert.
+    fn draw_quote_markers(&self, ctx: &mut dyn RenderContext) {
+        let f = self.theme.plain_text;
+        for marker in &self.quote_markers {
+            let mut lines = self.layout_lines.iter();
+            let line = lines.position(|line| line.block_index == marker.block_index);
+            let Some(line) = line else {
+                continue;
+            };
+            let top = self.top_of_titles(line, marker.level);
+            let y = top.unwrap_or(self.layout_lines[line].y) - self.scroll_offset;
+            if y + self.theme.line_height < 0 || y > self.h {
+                continue;
+            }
+            ctx.set_font(f.font_type, f.font_style, f.font_size);
+            ctx.set_color(self.theme.structural_color);
+            let baseline = self.y + y + f.font_size as i32;
+            ctx.draw_text(&marker.text, self.x + marker.x, baseline);
+        }
+    }
+
     fn draw_alert_titles(&self, ctx: &mut dyn RenderContext) {
         let f = self.theme.plain_text;
         for title in &self.alert_titles {
@@ -3781,6 +3820,7 @@ impl Renderer {
         // items and nested content read as one continuous rule.
         self.draw_quote_bars(ctx, viewport_top, viewport_bottom);
         self.draw_alert_titles(ctx);
+        self.draw_quote_markers(ctx);
 
         for line in &self.layout_lines {
             if line.y + line.height < viewport_top || line.y > viewport_bottom {
@@ -5254,6 +5294,34 @@ The end.
         assert_eq!(colors("Quote"), [None]);
         assert_eq!(display.top_of_titles(index_of("Second"), 0), Some(other.y));
         assert_eq!(display.top_of_titles(index_of("Quote"), 0), None);
+    }
+
+    #[test]
+    fn list_items_that_start_with_a_quote_have_a_marker() {
+        let md = "9. a\n10. > [!TIP]\n    > b\n    >\n    > - > c\n    >\n    > d\n\n    e\n";
+        let display = alerts(md, Theme::default(), 400);
+        let line_of = |text: &str| {
+            let is_text = |run: &VisualRun| &*run.text == text;
+            let mut lines = display.layout_lines.iter();
+            lines.find(|line| line.runs.iter().any(is_text)).unwrap()
+        };
+        let [number, bullet] = &display.quote_markers[..] else {
+            panic!("{:?}", display.quote_markers);
+        };
+        assert_eq!((&*number.text, &*bullet.text), ("2. ", "• "));
+        assert_eq!(number.block_index, line_of("b").block_index);
+        assert_eq!(bullet.block_index, line_of("c").block_index);
+        assert_eq!((number.level, bullet.level), (0, 1));
+
+        // The bar is where the text of the other items starts, for everything in the quote.
+        let bars = |text: &str| &display.layout_leaf_bars[line_of(text).block_index];
+        let offset = display.theme.quote_bar_offset;
+        assert_eq!(bars("b"), &[line_of("a").base_x + offset]);
+        assert_eq!(line_of("a").base_x, line_of("e").base_x);
+        assert_eq!(bars("b"), bars("d"));
+        assert_eq!(bars("b")[0], bars("c")[0]);
+        assert!(number.x < bars("b")[0] && line_of("b").base_x < bullet.x);
+        assert!(bullet.x < bars("c")[1] && bars("c")[1] < line_of("c").base_x);
     }
 
     #[test]

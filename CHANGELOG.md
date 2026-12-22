@@ -82,6 +82,9 @@ While pre-1.0, the minor version is bumped for breaking changes.
 
 ### Fixed
 
+- List items that start with a quote have a marker, and the bars of quotes in list items
+  are always where the text of the item starts. They used to be in the wrong place next to
+  wide markers and nested lists. `LeafInfo::quote_markers` has these markers. (#29)
 - A table that is the first thing in a list item is drawn next to the marker of the item,
   instead of only the marker, and `tree_walk::leaf_block_type` reports it as a table.
   Other tables in list items are aligned with the text of the item. (#28)

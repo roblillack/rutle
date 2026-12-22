@@ -51,6 +51,9 @@ pub struct LeafInfo {
     pub kind: ParaKind,
     /// `Some` when this leaf is the first paragraph of a list/checklist entry.
     pub marker: Option<ListMarker>,
+    /// The markers of the list items that start with a quote or alert which starts with
+    /// this leaf, outermost first, and the `list_levels` of these items.
+    pub quote_markers: Vec<(usize, ListMarker)>,
     /// List/checklist indentation depth (0 = top-level item or not in a list).
     pub depth: usize,
     /// Number of enclosing lists/checklists (0 = not in any list). Unlike `depth`, this
@@ -64,6 +67,19 @@ pub struct LeafInfo {
     /// definition paragraphs are 1 — which is exactly the indentation step that sets a
     /// definition off from its term.
     pub definition_depth: usize,
+}
+
+impl LeafInfo {
+    /// The marker of the list item at this level, if this leaf is at its start.
+    pub fn marker_at(&self, list_levels: usize) -> Option<&ListMarker> {
+        if self.list_levels == list_levels && self.marker.is_some() {
+            return self.marker.as_ref();
+        }
+        let mut markers = self.quote_markers.iter();
+        markers
+            .find(|marker| marker.0 == list_levels)
+            .map(|marker| &marker.1)
+    }
 }
 
 /// Enumerate every leaf in document order.
@@ -114,6 +130,7 @@ fn walk_para(
         Paragraph::Table { .. } => leaf(ParaKind::Table),
         Paragraph::HorizontalRule => leaf(ParaKind::HorizontalRule),
         Paragraph::Quote { children } | Paragraph::Alert { children, .. } => {
+            let first = out.len();
             for (c, child) in children.iter().enumerate() {
                 walk_para(
                     child,
@@ -124,6 +141,9 @@ fn walk_para(
                     None,
                     out,
                 );
+            }
+            if let (Some(marker), Some(leaf)) = (marker, out.get_mut(first)) {
+                leaf.quote_markers.insert(0, (list_depth, marker));
             }
         }
         Paragraph::OrderedList { entries } => walk_list(
@@ -277,6 +297,7 @@ fn push_leaf(
         path,
         kind,
         marker,
+        quote_markers: Vec::new(),
         depth: list_depth.saturating_sub(1),
         list_levels: list_depth,
         quote_depth,
