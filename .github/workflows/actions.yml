@@ -94,6 +94,14 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v3
 
+      # `cargo release` leaves CHANGELOG.md alone for prereleases (`v1.2.3-beta.1`),
+      # so their notes are still under `## [Unreleased]`. Give that section the
+      # prerelease's version, in this checkout only, for the next step to find.
+      - name: Use the unreleased changelog notes for a prerelease
+        if: contains(github.ref_name, '-')
+        run: |
+          sed -i "s/^## \[Unreleased\].*/## [${GITHUB_REF_NAME#v}] - $(date +%F)/" CHANGELOG.md
+
       # Strips the tag's `v` prefix, pulls the matching `## [X.Y.Z]` section out
       # of CHANGELOG.md (via parse-changelog) and posts it as the release body.
       # `cargo release` rolls the changelog and pushes the tag, which triggers
