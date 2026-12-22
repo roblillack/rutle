@@ -12,8 +12,8 @@
 
 use super::inline_convert::{inline_to_spans, spans_to_inline};
 use super::reveal::{
-    RevealStyle, clear_reveal_style, next_tag_boundary, prev_tag_boundary, reveal_tag_count_at,
-    reveal_tag_to_remove, unwrap_links,
+    RevealStyle, clear_reveal_style, link_edge_at, next_tag_boundary, prev_tag_boundary,
+    reveal_tag_count_at, reveal_tag_to_remove, unwrap_links,
 };
 use super::structured_document::{
     Block, BlockType, InlineContent, TextRun, TextStyle, is_raw_block, normalize_plain_text,
@@ -314,7 +314,18 @@ impl Editor {
     /// inline portion of classic Pure's cursor breadcrumb.
     pub fn cursor_inline_labels(&self) -> Vec<&'static str> {
         let runs = tree_walk::leaf_inline(&self.tdoc, &self.cursor.path);
-        inline_labels_at(&runs, self.cursor.offset, self.cursor_affinity)
+        let mut affinity = self.cursor_affinity;
+        // Text goes to the side of the link's tag the caret is on, see `insert_text`.
+        if self.reveal_codes
+            && let Some((is_start, _)) = link_edge_at(&runs, self.cursor.offset)
+        {
+            match (is_start, self.cursor_inside_link()) {
+                (true, true) => affinity = Affinity::Right,
+                (false, false) => return Vec::new(),
+                _ => {}
+            }
+        }
+        inline_labels_at(&runs, self.cursor.offset, affinity)
     }
 
     /// Whether reveal-codes mode is active (see the `reveal_codes` field).
@@ -726,9 +737,61 @@ impl Editor {
         // Any cursor move other than reveal-tag stepping lands "before" the tags;
         // the two horizontal movers restore the stepped value after calling this.
         self.cursor_reveal_stop = 0;
-        // Likewise, most moves reset affinity to the historical left bias; the
-        // horizontal movers restore the stepped affinity after normalizing.
-        self.cursor_affinity = Affinity::Left;
+        // Likewise, most moves reset affinity to the default; the horizontal movers
+        // restore the stepped affinity after normalizing.
+        self.cursor_affinity = self.default_affinity();
+    }
+
+    /// The affinity of a caret that wasn't stepped to where it is: `Left`, except at
+    /// the end of a link, where that would be the position inside of it. Text typed
+    /// behind a link must not become a part of it by accident.
+    fn default_affinity(&self) -> Affinity {
+        if self.affinity_active() && !self.reveal_codes {
+            let content = tree_walk::leaf_inline(&self.tdoc, &self.cursor.path);
+            if let Some((false, _)) = link_edge_at(&content, self.cursor.offset) {
+                return Affinity::Right;
+            }
+        }
+        Affinity::Left
+    }
+
+    /// Whether the caret is in a link. At the edge of one, that depends on the side.
+    fn cursor_inside_link(&self) -> bool {
+        let content = tree_walk::leaf_inline(&self.tdoc, &self.cursor.path);
+        let mut end = 0;
+        for item in &content {
+            let start = end;
+            end += item.text_len();
+            if start < self.cursor.offset && self.cursor.offset < end {
+                return matches!(item, InlineContent::Link { .. });
+            }
+        }
+        let Some((is_start, tags_before)) = link_edge_at(&content, self.cursor.offset) else {
+            return false;
+        };
+        if self.reveal_codes {
+            (self.cursor_reveal_stop > tags_before) == is_start
+        } else {
+            self.affinity_active() && (self.cursor_affinity == Affinity::Right) == is_start
+        }
+    }
+
+    /// If the caret is at the edge of a link, put it on this side of the edge.
+    fn put_cursor_at_link_edge(&mut self, inside: bool) {
+        let content = tree_walk::leaf_inline(&self.tdoc, &self.cursor.path);
+        let Some((is_start, tags_before)) = link_edge_at(&content, self.cursor.offset) else {
+            return;
+        };
+        let behind_tag = is_start == inside;
+        if self.reveal_codes {
+            self.cursor_reveal_stop = if behind_tag { tags_before + 1 } else { 0 };
+        } else if self.affinity_active() {
+            self.cursor_affinity = if behind_tag {
+                Affinity::Right
+            } else {
+                Affinity::Left
+            };
+        }
     }
 
     // ----- Cursor & selection --------------------------------------------------------
@@ -741,8 +804,18 @@ impl Editor {
         self.break_undo_coalescing();
         self.cursor = tree_walk::clamp_position(&self.tdoc, &pos);
         self.selection = None;
-        self.cursor_affinity = Affinity::Left;
+        self.cursor_reveal_stop = 0;
+        self.cursor_affinity = self.default_affinity();
         self.trigger_paragraph_change();
+    }
+
+    /// Like [`Self::set_cursor`], but choose the side of a style boundary. This has no
+    /// effect anywhere else, or if the backend doesn't support it.
+    pub fn set_cursor_with_affinity(&mut self, pos: DocumentPosition, affinity: Affinity) {
+        self.set_cursor(pos);
+        if self.affinity_active() && !self.reveal_codes && self.cursor_at_style_boundary() {
+            self.cursor_affinity = affinity;
+        }
     }
 
     pub fn selection(&self) -> Option<(DocumentPosition, DocumentPosition)> {
@@ -845,9 +918,9 @@ impl Editor {
         let bias_right = self.affinity_active()
             && self.selection.is_none()
             && self.cursor_affinity == Affinity::Right;
-        self.cursor_reveal_stop = 0;
-        self.cursor_affinity = Affinity::Left;
         if self.leaf_count() == 0 {
+            self.cursor_reveal_stop = 0;
+            self.cursor_affinity = Affinity::Left;
             self.tdoc
                 .add_paragraph(Paragraph::new_text().with_content(inline_to_spans(&[
                     InlineContent::Text(TextRun::plain(text)),
@@ -869,10 +942,15 @@ impl Editor {
         }
 
         let offset = self.cursor.offset;
+        let inside_link = self.cursor_inside_link();
         self.edit_leaf(&path, |content| {
-            insert_into_content(content, offset, text, bias_right)
+            let (content, offset) = target_content(content, offset, inside_link);
+            insert_into_content(content, offset, text, bias_right && !inside_link)
         });
         self.cursor.offset = offset + text.len();
+        // The caret follows the text, so it stays on the same side of the edge.
+        self.cursor_reveal_stop = 0;
+        self.cursor_affinity = Affinity::Left;
         Ok(())
     }
 
@@ -1157,11 +1235,14 @@ impl Editor {
             &DocumentPosition::at(path.clone(), offset),
         )
         .offset;
+        // What is typed instead of a part of a link belongs to the link.
+        let in_link = self.is_part_of_link(&path, prev, offset);
         if prev < offset {
             self.delete_intra_leaf_range(&path, prev, offset);
             self.cursor.offset = prev;
         }
         self.normalize_cursor();
+        self.put_cursor_at_link_edge(in_link);
         Ok(())
     }
 
@@ -1255,15 +1336,10 @@ impl Editor {
             &DocumentPosition::at(path.clone(), offset),
         )
         .offset;
-        if next > offset {
-            self.edit_leaf(&path, |content| {
-                let mut block = Block::paragraph();
-                block.content = std::mem::take(content);
-                block.delete_text_range(offset, next);
-                *content = block.content;
-            });
-        }
+        let in_link = self.is_part_of_link(&path, offset, next);
+        self.delete_intra_leaf_range(&path, offset, next);
         self.normalize_cursor();
+        self.put_cursor_at_link_edge(in_link);
         Ok(())
     }
 
@@ -1283,9 +1359,11 @@ impl Editor {
             // Cross-leaf word delete is handled as a plain backspace in Phase 1.
             return self.delete_backward();
         }
+        let in_link = self.is_part_of_link(&to.path, to.offset, from.offset);
         self.delete_intra_leaf_range(&to.path, to.offset, from.offset);
         self.cursor = to;
         self.normalize_cursor();
+        self.put_cursor_at_link_edge(in_link);
         self.selection = None;
         Ok(())
     }
@@ -1305,8 +1383,10 @@ impl Editor {
         if to == from || to.path != from.path {
             return self.delete_forward();
         }
+        let in_link = self.is_part_of_link(&from.path, from.offset, to.offset);
         self.delete_intra_leaf_range(&from.path, from.offset, to.offset);
         self.normalize_cursor();
+        self.put_cursor_at_link_edge(in_link);
         self.selection = None;
         Ok(())
     }
@@ -1316,6 +1396,9 @@ impl Editor {
             return Ok(());
         };
         let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        let in_link = start.path == end.path
+            && start.offset < end.offset
+            && self.is_part_of_link(&start.path, start.offset, end.offset);
 
         if start.path == end.path {
             self.delete_intra_leaf_range(&start.path, start.offset, end.offset);
@@ -1352,7 +1435,21 @@ impl Editor {
         }
         self.selection = None;
         self.normalize_cursor();
+        self.put_cursor_at_link_edge(in_link);
         Ok(())
+    }
+
+    /// Whether the range is a part of a link, but not all of it.
+    fn is_part_of_link(&self, path: &TreePath, start: usize, end: usize) -> bool {
+        let mut offset = 0;
+        tree_walk::leaf_inline(&self.tdoc, path).iter().any(|item| {
+            let item_start = offset;
+            offset += item.text_len();
+            matches!(item, InlineContent::Link { .. })
+                && item_start <= start
+                && end <= offset
+                && end - start < offset - item_start
+        })
     }
 
     fn delete_intra_leaf_range(&mut self, path: &TreePath, start: usize, end: usize) {
@@ -1781,6 +1878,7 @@ impl Editor {
             self.tdoc
                 .add_paragraph(Paragraph::new_text().with_content(inline_to_spans(&[inline])));
             self.cursor = DocumentPosition::at(TreePath::root(0), len);
+            self.put_cursor_at_link_edge(false);
             return Ok(());
         }
         if self.selection.is_some() {
@@ -1793,7 +1891,11 @@ impl Editor {
         }
         let offset = self.cursor.offset;
         let inserted_len = inline.text_len();
+        // Links can't be nested, so another link splits the one around it.
+        let is_link = matches!(inline, InlineContent::Link { .. });
+        let inside_link = !is_link && self.cursor_inside_link();
         self.edit_leaf(&path, |content| {
+            let (content, offset) = target_content(content, offset, inside_link);
             let mut block = Block::paragraph();
             block.content = std::mem::take(content);
             let right = block.split_content_at(offset);
@@ -1804,6 +1906,7 @@ impl Editor {
         });
         self.cursor.offset = offset + inserted_len;
         self.selection = None;
+        self.put_cursor_at_link_edge(inside_link);
         Ok(())
     }
 
@@ -3533,6 +3636,16 @@ impl Editor {
             self.trigger_paragraph_change();
             return Ok(());
         }
+        // Text pasted into a link becomes a part of it.
+        if let [Paragraph::Text { content }] = &document.paragraphs[..]
+            && self.cursor_inside_link()
+        {
+            for run in spans_to_inline(content) {
+                self.insert_inline_at_cursor(run)?;
+            }
+            self.trigger_paragraph_change();
+            return Ok(());
+        }
         let Some(i) = self.cursor_top_index() else {
             // Non-top-level cursor (inside a quote child or list item). Full structural
             // splicing into nested containers isn't supported yet, but each fragment
@@ -3748,7 +3861,8 @@ impl Default for Editor {
 }
 
 /// Insert `text` into a flat inline-content vector at byte `offset`, preserving the style
-/// of the run the cursor sits in and keeping insertions at link edges outside the link.
+/// of the run the cursor sits in and keeping insertions at link edges outside the link;
+/// see [`target_content`] for the inside.
 fn insert_into_content(
     content: &mut Vec<InlineContent>,
     offset: usize,
@@ -3814,6 +3928,33 @@ fn insert_into_content(
                 content.insert(idx + 1, InlineContent::Text(TextRun::plain(text)));
             }
         }
+    }
+}
+
+/// The content of the link at `offset`, or at one of its edges, and the offset in there. If
+/// there is no such link, or `inside_link` isn't set, this is what was passed in.
+fn target_content(
+    content: &mut Vec<InlineContent>,
+    offset: usize,
+    inside_link: bool,
+) -> (&mut Vec<InlineContent>, usize) {
+    let mut start = 0;
+    let link = content.iter().position(|item| {
+        let item_start = start;
+        start += item.text_len();
+        let is_here = item_start <= offset && offset <= start;
+        if is_here && matches!(item, InlineContent::Link { .. }) {
+            start = item_start;
+            return true;
+        }
+        false
+    });
+    match link.filter(|_| inside_link) {
+        Some(index) => match &mut content[index] {
+            InlineContent::Link { content, .. } => (content, offset - start),
+            _ => unreachable!("only links are found"),
+        },
+        None => (content, offset),
     }
 }
 
@@ -4084,6 +4225,135 @@ mod tests {
         // Right stop reads the bold run to the right.
         editor.move_cursor_right();
         assert_eq!(editor.cursor_inline_labels(), vec!["Bold"]);
+    }
+
+    #[test]
+    fn cursor_inline_labels_follow_the_tags_of_links() {
+        for reveal_codes in [false, true] {
+            let mut editor = Editor::new();
+            editor.set_reveal_codes(reveal_codes);
+            editor.set_document(markdown_to_document("a[b](u)c"));
+            let mut labels = Vec::new();
+            for _ in 0..6 {
+                labels.push(editor.cursor_inline_labels().join(" "));
+                editor.move_cursor_right();
+            }
+            assert_eq!(labels, ["", "", "Link", "Link", "", ""], "{reveal_codes}");
+        }
+    }
+
+    /// Steps to `presses` positions to the right and types something.
+    fn typed_after(source: &str, presses: usize, reveal_codes: bool) -> String {
+        let mut editor = Editor::new();
+        editor.set_reveal_codes(reveal_codes);
+        editor.set_document(markdown_to_document(source));
+        for _ in 0..presses {
+            editor.move_cursor_right();
+        }
+        editor.insert_text("x").unwrap();
+        editor.insert_text("y").unwrap();
+        md(&editor)
+    }
+
+    #[test]
+    fn text_is_typed_on_the_side_of_a_link_edge_the_caret_is_on() {
+        for reveal_codes in [false, true] {
+            let typed = |source, presses| typed_after(source, presses, reveal_codes);
+            assert_eq!(typed("a [b](u) c", 2), "a xy[b](u) c");
+            assert_eq!(typed("a [b](u) c", 3), "a [xyb](u) c");
+            assert_eq!(typed("a [b](u) c", 4), "a [bxy](u) c");
+            assert_eq!(typed("a [b](u) c", 5), "a [b](u)xy c");
+            assert_eq!(typed("[b](u)", 0), "xy[b](u)");
+            assert_eq!(typed("[b](u)", 1), "[xyb](u)");
+            assert_eq!(typed("[b](u)", 2), "[bxy](u)");
+            assert_eq!(typed("[b](u)", 3), "[b](u)xy");
+            // There is no other way to get text next to an image into a link.
+            assert_eq!(typed("[![b](i)](u)", 1), "[xy![b](i)](u)");
+            assert_eq!(typed("[![b](i)](u)", 2), "[![b](i)xy](u)");
+            assert_eq!(typed("[![b](i)](u)", 3), "[![b](i)](u)xy");
+        }
+    }
+
+    #[test]
+    fn the_caret_is_outside_of_links_unless_stepped_into() {
+        let mut editor = Editor::new();
+        editor.set_document(markdown_to_document("a [b](u)"));
+        editor.move_cursor_to_line_end();
+        assert!(editor.cursor_inline_labels().is_empty());
+        editor.insert_text("x").unwrap();
+        assert_eq!(md(&editor), "a [b](u)x");
+        // Deleting the text behind the link doesn't change that.
+        editor.delete_backward().unwrap();
+        editor.insert_text("y").unwrap();
+        assert_eq!(md(&editor), "a [b](u)y");
+
+        for reveal_codes in [false, true] {
+            let mut editor = Editor::new();
+            editor.set_reveal_codes(reveal_codes);
+            editor.insert_link_at_cursor("u", "b").unwrap();
+            editor.insert_text("x").unwrap();
+            assert_eq!(md(&editor), "[b](u)x");
+        }
+
+        // One position is all there is without support for affinity.
+        let mut editor = Editor::new();
+        editor.set_affinity_supported(false);
+        editor.set_document(markdown_to_document("[b](u)"));
+        editor.move_cursor_right();
+        editor.insert_text("x").unwrap();
+        assert_eq!(md(&editor), "[b](u)x");
+    }
+
+    #[test]
+    fn replaced_text_of_a_link_stays_in_the_link() {
+        let at = |offset| DocumentPosition::at(TreePath::root(0), offset);
+        for (start, end, expected) in [
+            (0, 1, "[xwo](u) b"),
+            (1, 3, "[tx](u) b"),
+            (0, 3, "x b"),
+            (1, 4, "[t](u)xb"),
+        ] {
+            let mut editor = Editor::new();
+            editor.set_document(markdown_to_document("[two](u) b"));
+            editor.set_selection(at(start), at(end));
+            editor.insert_text("x").unwrap();
+            assert_eq!(md(&editor), expected);
+        }
+        let mut editor = Editor::new();
+        editor.set_document(markdown_to_document("[two](u) b"));
+        editor.set_cursor(at(3));
+        editor.delete_backward().unwrap();
+        editor.insert_text("x").unwrap();
+        assert_eq!(md(&editor), "[twx](u) b");
+    }
+
+    #[test]
+    fn text_is_pasted_on_the_side_of_a_link_edge_the_caret_is_on() {
+        for (presses, expected) in [
+            (0, "**x** y[b](u)"),
+            (1, "[**x** yb](u)"),
+            (2, "[b**x** y](u)"),
+            (3, "[b](u)**x** y"),
+        ] {
+            let mut editor = Editor::new();
+            editor.set_document(markdown_to_document("[b](u)"));
+            for _ in 0..presses {
+                editor.move_cursor_right();
+            }
+            let fragment = markdown_to_document("**x** y");
+            editor.insert_document(&fragment).unwrap();
+            assert_eq!(md(&editor), expected);
+        }
+        // Another link can't go into this one.
+        let mut editor = Editor::new();
+        editor.set_document(markdown_to_document("[bc](u)"));
+        editor.move_cursor_to_line_start();
+        editor.move_cursor_right();
+        editor.move_cursor_right();
+        editor
+            .insert_document(&markdown_to_document("[x](v)"))
+            .unwrap();
+        assert_eq!(md(&editor), "[b](u)[x](v)[c](u)");
     }
 
     #[test]

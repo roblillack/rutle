@@ -29,9 +29,21 @@ While pre-1.0, the minor version is bumped for breaking changes.
 - `Renderer::invalidate_measurements()` has the text measured again at the
   next layout, for a frontend whose `RenderContext` measures in other fonts at
   the same sizes. (#16)
+- `Editor::set_cursor_with_affinity(pos, affinity)`: put the caret on a certain side of
+  a style boundary. (#24)
 
 ### Changed
 
+- The two caret positions at the edge of a link make a difference for more than the
+  look of the caret: text that is typed or pasted goes to the side the caret is on. It
+  always used to end up outside, so there was no way to get text next to an image that
+  is in a link. The caret only is inside when it was stepped there, or after deleting
+  a part of the link, so moving to the end of a line and typing still doesn't extend
+  the link there. The same goes for the positions next to the tags of reveal codes.
+  Without support for affinity, text still goes outside. (#24)
+- `Editor::cursor_inline_labels()` tells which side of a link's tag the caret is on when
+  reveal codes are shown. (#24)
+- Text that is pasted into the middle of a link no longer splits it. (#24)
 - **Breaking:** `Theme` gained the fields `header_level_4` to `header_level_6`,
   and `ParaKind::CodeBlock` the field `language`. (#21)
 - **Breaking:** the `tdoc` dependency is now `0.13`. (#19)
