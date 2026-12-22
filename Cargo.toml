@@ -26,12 +26,8 @@ include = [
 ]
 
 [dependencies]
-tdoc = { version = "0.12.4", default-features = false, features = ["markdown"] }
+tdoc = { version = "0.13.0-beta.1", default-features = false, features = ["markdown"] }
 unicode-segmentation = "1.10"
-
-# Until the next release of tdoc.
-[patch.crates-io]
-tdoc = { git = "https://github.com/roblillack/tdoc", branch = "raw-spans" }
 
 [dev-dependencies]
 insta = "1.34"

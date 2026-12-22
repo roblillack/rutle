@@ -21,6 +21,7 @@ While pre-1.0, the minor version is bumped for breaking changes.
 
 ### Changed
 
+- **Breaking:** the `tdoc` dependency is now `0.13`.
 - **Breaking:** `TextRun` gained the field `raw`, and `Theme` the field
   `raw_color`.
 - **Breaking:** images in Markdown documents are no longer links in the editor.
