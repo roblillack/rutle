@@ -16,6 +16,8 @@ use crate::render_context::FontType;
 use crate::render_context::RenderContext;
 use crate::render_context::{RevealTag, RevealTagKind};
 use crate::theme::{FontSettings, Theme};
+use std::fmt;
+use std::sync::Arc;
 
 /// A search match in the document
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,7 +106,7 @@ fn push_line(
 
 /// Build a [`VisualRun`] for content text with the given resolved style.
 fn run_from_style(
-    text: String,
+    text: RunText,
     x: i32,
     width: i32,
     char_range: (usize, usize),
@@ -132,7 +134,8 @@ fn run_from_style(
 }
 
 /// Place a single token (a word or a whole link) onto the current line, wrapping
-/// to the next line when it doesn't fit.
+/// to the next line when it doesn't fit. Its widths come measured, by
+/// [`measure_token`].
 ///
 /// When `break_long_words` is set and the token is wider than a full line, it is
 /// split greedily at character boundaries so it can never bleed past the
@@ -151,35 +154,22 @@ fn push_token_wrapped(
     width: i32,
     line_height: i32,
     break_long_words: bool,
-    defer_trailing_space: bool,
-    text: &str,
+    source: &Arc<str>,
+    range: std::ops::Range<usize>,
+    (token_width, fit_width): (i32, i32),
     char_base: usize,
     inline_index: usize,
     block_idx: usize,
     style: ResolvedRunStyle,
 ) {
     let (font, fstyle, size) = (style.font_type, style.font_style, style.font_size);
-    let token_width = ctx.text_width(text, font, fstyle, size) as i32;
+    let offset = range.start;
+    let text = &source[range];
+    // The part of the token from byte `from` to `to`, as the text of a run.
+    let cut = |from: usize, to: usize| RunText::slice(source, offset + from..offset + to);
 
     let must_break = break_long_words && width > 0 && token_width > width;
     if !must_break {
-        // A token carries its trailing whitespace. When `defer_trailing_space` is
-        // set, that space must not push the wrap decision: a word whose glyphs fit
-        // belongs on this line even when its trailing space would spill past the
-        // edge (the space is then invisible at the line end). Testing the trimmed
-        // width mirrors classic Pure, which held the inter-word space pending and
-        // dropped it at the break. Off by default so pixel backends keep wrapping
-        // on the full token width.
-        let fit_width = if defer_trailing_space {
-            let trimmed = text.trim_end_matches(|c: char| c.is_whitespace());
-            if trimmed.len() == text.len() {
-                token_width
-            } else {
-                ctx.text_width(trimmed, font, fstyle, size) as i32
-            }
-        } else {
-            token_width
-        };
         // Wrap to the next line if it doesn't fit and we're not already at the
         // line start, then place the whole token (original behavior).
         if *current_x + fit_width > start_x + width && *current_x > start_x {
@@ -195,7 +185,7 @@ fn push_token_wrapped(
             *current_y += line_height;
         }
         current_line.push(run_from_style(
-            text.to_string(),
+            cut(0, text.len()),
             *current_x,
             token_width,
             (char_base, char_base + text.len()),
@@ -239,7 +229,7 @@ fn push_token_wrapped(
             let chunk = &text[seg_start..fit_end];
             let w = ctx.text_width(chunk, font, fstyle, size) as i32;
             current_line.push(run_from_style(
-                chunk.to_string(),
+                cut(seg_start, fit_end),
                 *current_x,
                 w,
                 (char_base + seg_start, char_base + fit_end),
@@ -257,7 +247,7 @@ fn push_token_wrapped(
             let chunk = &text[seg_start..cand_end];
             let w = ctx.text_width(chunk, font, fstyle, size) as i32;
             current_line.push(run_from_style(
-                chunk.to_string(),
+                cut(seg_start, cand_end),
                 *current_x,
                 w,
                 (char_base + seg_start, char_base + cand_end),
@@ -286,12 +276,251 @@ fn push_token_wrapped(
     }
 }
 
-/// Word-wrap one styled text run onto the running line(s): emit any leading
-/// whitespace as its own run, then place each word (with its trailing
-/// whitespace) via [`push_token_wrapped`]. Shared by the plain-text path and the
-/// per-span link path so links keep each span's own weight/slant while the
-/// wrapping stays identical. `char_base` is the byte offset of `text` within the
-/// leaf; `inline_index` is the owning inline element's index in the block.
+/// The widths of `text`, a token, in `style`: whole, and the width that decides
+/// whether it fits on a line.
+///
+/// A token carries its trailing whitespace. When `defer_trailing_space` is set,
+/// that space must not push the wrap decision: a word whose glyphs fit belongs on
+/// this line even when its trailing space would spill past the edge (the space
+/// is then invisible at the line end). Testing the trimmed width mirrors classic
+/// Pure, which held the inter-word space pending and dropped it at the break. Off
+/// by default so pixel backends keep wrapping on the full token width.
+fn measure_token(
+    ctx: &mut dyn RenderContext,
+    text: &str,
+    style: &ResolvedRunStyle,
+    defer_trailing_space: bool,
+) -> (i32, i32) {
+    let (font, fstyle, size) = (style.font_type, style.font_style, style.font_size);
+    let width = ctx.text_width(text, font, fstyle, size) as i32;
+    if !defer_trailing_space {
+        return (width, width);
+    }
+    let trimmed = text.trim_end_matches(|c: char| c.is_whitespace());
+    if trimmed.len() == text.len() {
+        (width, width)
+    } else {
+        (width, ctx.text_width(trimmed, font, fstyle, size) as i32)
+    }
+}
+
+/// A word of a text run, with the whitespace after it, and its widths (see
+/// [`measure_token`]).
+#[derive(Clone, Copy, Debug)]
+struct MeasuredToken {
+    /// Byte range within the run's text.
+    start: u32,
+    end: u32,
+    widths: (i32, i32),
+}
+
+/// A text run split into words and measured. No width of the layout changes
+/// any of it, so a run is measured once and laid out at any width from this.
+#[derive(Clone, Copy, Debug)]
+struct MeasuredText<'a> {
+    /// The run's text, which the runs laid out of it are cut from.
+    source: &'a Arc<str>,
+    /// The whitespace the run starts with: where it ends, and its width.
+    leading: Option<(usize, i32)>,
+    tokens: &'a [MeasuredToken],
+}
+
+/// Split `text` into words, each with the whitespace after it but a newline,
+/// and measure them in `style`: the words onto `tokens`, and the whitespace
+/// the run starts with returned.
+fn measure_styled_text(
+    ctx: &mut dyn RenderContext,
+    text: &str,
+    style: &ResolvedRunStyle,
+    defer_trailing_space: bool,
+    tokens: &mut Vec<MeasuredToken>,
+) -> Option<(usize, i32)> {
+    let space_end = text
+        .char_indices()
+        .find(|(_, c)| !c.is_whitespace())
+        .map_or(text.len(), |(i, _)| i);
+    let leading = (space_end > 0).then(|| {
+        let space_width = ctx.text_width(
+            &text[..space_end],
+            style.font_type,
+            style.font_style,
+            style.font_size,
+        ) as i32;
+        (space_end, space_width)
+    });
+
+    let mut word_start = 0;
+    let mut in_word = false;
+    for (i, ch) in text
+        .char_indices()
+        .chain(std::iter::once((text.len(), ' ')))
+    {
+        let is_whitespace = ch.is_whitespace();
+        if in_word && (is_whitespace || i == text.len()) {
+            // End of word: it takes the whitespace after it along, up to a newline.
+            let word_end = text[i..]
+                .char_indices()
+                .find(|&(_, c)| !c.is_whitespace() || c == '\n')
+                .map_or(text.len(), |(j, _)| i + j);
+            tokens.push(MeasuredToken {
+                start: word_start as u32,
+                end: word_end as u32,
+                widths: measure_token(
+                    ctx,
+                    &text[word_start..word_end],
+                    style,
+                    defer_trailing_space,
+                ),
+            });
+            in_word = false;
+        } else if !in_word && !is_whitespace {
+            word_start = i;
+            in_word = true;
+        }
+    }
+    leading
+}
+
+/// A text run of a block measured, with what it was measured as: found again
+/// by where the run starts in its leaf, how long it is and the font it is set
+/// in.
+#[derive(Clone, Debug)]
+struct MeasuredRun {
+    char_base: usize,
+    len: usize,
+    font: (FontType, FontStyle, u8),
+    defer_trailing_space: bool,
+    /// Measured as one token, not split into words: a link set flat.
+    whole: bool,
+    /// The run's text, shared by the runs a layout cuts from it.
+    source: Arc<str>,
+    leading: Option<(usize, i32)>,
+    /// Its words, in [`BlockMeasures::tokens`].
+    tokens: std::ops::Range<usize>,
+}
+
+/// The text runs of a block, measured — kept across layouts (see
+/// `Renderer::measured_runs`). Cleared rather than dropped when the document
+/// changes, so measuring it again reuses the room.
+#[derive(Clone, Debug, Default)]
+struct BlockMeasures {
+    runs: Vec<MeasuredRun>,
+    tokens: Vec<MeasuredToken>,
+}
+
+impl BlockMeasures {
+    fn clear(&mut self) {
+        self.runs.clear();
+        self.tokens.clear();
+    }
+}
+
+/// Where a layout of a block's content finds its text runs measured: the
+/// block's kept measures, and where the next run looked up likely is in them —
+/// a layout looks the runs up in the order it measured them. Without kept
+/// measures, each run is measured on its own.
+struct RunCache<'c> {
+    block: Option<&'c mut BlockMeasures>,
+    next: usize,
+    scratch: BlockMeasures,
+}
+
+impl RunCache<'_> {
+    /// `text`, the run starting at `char_base` in its leaf, measured in `style`:
+    /// as measured before, or now.
+    fn measured(
+        &mut self,
+        ctx: &mut dyn RenderContext,
+        text: &str,
+        char_base: usize,
+        style: &ResolvedRunStyle,
+        defer_trailing_space: bool,
+    ) -> MeasuredText<'_> {
+        self.find_or_measure(ctx, text, char_base, style, defer_trailing_space, false)
+    }
+
+    /// `text`, the run starting at `char_base` in its leaf, measured as one
+    /// token (see [`measure_token`]): as measured before, or now.
+    fn measured_token(
+        &mut self,
+        ctx: &mut dyn RenderContext,
+        text: &str,
+        char_base: usize,
+        style: &ResolvedRunStyle,
+        defer_trailing_space: bool,
+    ) -> MeasuredText<'_> {
+        self.find_or_measure(ctx, text, char_base, style, defer_trailing_space, true)
+    }
+
+    fn find_or_measure(
+        &mut self,
+        ctx: &mut dyn RenderContext,
+        text: &str,
+        char_base: usize,
+        style: &ResolvedRunStyle,
+        defer_trailing_space: bool,
+        whole: bool,
+    ) -> MeasuredText<'_> {
+        let font = (style.font_type, style.font_style, style.font_size);
+        let block = match self.block.as_deref_mut() {
+            Some(block) => block,
+            None => {
+                self.scratch.clear();
+                &mut self.scratch
+            }
+        };
+        let matches = |run: &MeasuredRun| {
+            run.char_base == char_base
+                && run.len == text.len()
+                && run.font == font
+                && run.defer_trailing_space == defer_trailing_space
+                && run.whole == whole
+        };
+        let found = if block.runs.get(self.next).is_some_and(matches) {
+            Some(self.next)
+        } else {
+            block.runs.iter().position(matches)
+        };
+        let index = found.unwrap_or_else(|| {
+            let start = block.tokens.len();
+            let leading = if whole {
+                block.tokens.push(MeasuredToken {
+                    start: 0,
+                    end: text.len() as u32,
+                    widths: measure_token(ctx, text, style, defer_trailing_space),
+                });
+                None
+            } else {
+                measure_styled_text(ctx, text, style, defer_trailing_space, &mut block.tokens)
+            };
+            block.runs.push(MeasuredRun {
+                char_base,
+                len: text.len(),
+                font,
+                defer_trailing_space,
+                whole,
+                source: Arc::from(text),
+                leading,
+                tokens: start..block.tokens.len(),
+            });
+            block.runs.len() - 1
+        });
+        self.next = index + 1;
+        let run = &block.runs[index];
+        MeasuredText {
+            source: &run.source,
+            leading: run.leading,
+            tokens: &block.tokens[run.tokens.clone()],
+        }
+    }
+}
+
+/// Word-wrap one styled text run, `measured` already, onto the running line(s):
+/// emit any leading whitespace as its own run, then place each word (with its
+/// trailing whitespace) via [`push_token_wrapped`]. Shared by the plain-text path
+/// and the per-span link path so links keep each span's own weight/slant while
+/// the wrapping stays identical. `char_base` is the byte offset of `text` within
+/// the leaf; `inline_index` is the owning inline element's index in the block.
 #[allow(clippy::too_many_arguments)]
 fn layout_styled_text(
     ctx: &mut dyn RenderContext,
@@ -305,105 +534,54 @@ fn layout_styled_text(
     width: i32,
     line_height: i32,
     break_long_words: bool,
-    defer_trailing_space: bool,
-    text: &str,
+    measured: MeasuredText<'_>,
     char_base: usize,
     inline_index: usize,
     block_idx: usize,
     style: ResolvedRunStyle,
 ) {
-    let font = style.font_type;
-    let fstyle = style.font_style;
-    let size = style.font_size;
-
-    let mut word_start = 0;
-    let mut in_word = false;
-    let mut leading_space_handled = false;
-
-    for (i, ch) in text
-        .char_indices()
-        .chain(std::iter::once((text.len(), ' ')))
-    {
-        let is_whitespace = ch.is_whitespace();
-
-        // Handle leading whitespace at the start of the run
-        if !leading_space_handled && is_whitespace && i == 0 {
-            // Find all leading whitespace
-            let mut space_end = 0;
-            for (idx, c) in text.char_indices() {
-                if c.is_whitespace() {
-                    space_end = idx + c.len_utf8();
-                } else {
-                    break;
-                }
-            }
-
-            if space_end > 0 {
-                let space_text = &text[..space_end];
-                let space_width = ctx.text_width(space_text, font, fstyle, size) as i32;
-
-                current_line.push(VisualRun {
-                    text: space_text.to_string(),
-                    x: *current_x,
-                    width: space_width,
-                    font_type: style.font_type,
-                    font_style: style.font_style,
-                    font_size: style.font_size,
-                    font_color: style.font_color,
-                    background_color: style.background_color,
-                    underline: style.underline,
-                    strikethrough: style.strikethrough,
-                    block_index: block_idx,
-                    char_range: (char_base, char_base + space_end),
-                    inline_index: Some(inline_index),
-                    checklist: None,
-                    reveal_tag: None,
-                });
-
-                *current_x += space_width;
-            }
-            leading_space_handled = true;
-        }
-
-        if in_word && (is_whitespace || i == text.len()) {
-            // End of word - extract word with trailing whitespace
-            let mut word_end = i;
-            // Include trailing whitespace in the word
-            while word_end < text.len()
-                && text[word_end..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_whitespace() && c != '\n')
-            {
-                word_end += text[word_end..].chars().next().unwrap().len_utf8();
-            }
-
-            let word_text = &text[word_start..word_end];
-            push_token_wrapped(
-                ctx,
-                lines,
-                line_ranges,
-                line_wraps,
-                current_line,
-                current_x,
-                current_y,
-                start_x,
-                width,
-                line_height,
-                break_long_words,
-                defer_trailing_space,
-                word_text,
-                char_base + word_start,
-                inline_index,
-                block_idx,
-                style,
-            );
-            in_word = false;
-        } else if !in_word && !is_whitespace {
-            // Start of new word
-            word_start = i;
-            in_word = true;
-        }
+    if let Some((space_end, space_width)) = measured.leading {
+        current_line.push(VisualRun {
+            text: RunText::slice(measured.source, 0..space_end),
+            x: *current_x,
+            width: space_width,
+            font_type: style.font_type,
+            font_style: style.font_style,
+            font_size: style.font_size,
+            font_color: style.font_color,
+            background_color: style.background_color,
+            underline: style.underline,
+            strikethrough: style.strikethrough,
+            block_index: block_idx,
+            char_range: (char_base, char_base + space_end),
+            inline_index: Some(inline_index),
+            checklist: None,
+            reveal_tag: None,
+        });
+        *current_x += space_width;
+    }
+    for token in measured.tokens {
+        let (start, end) = (token.start as usize, token.end as usize);
+        push_token_wrapped(
+            ctx,
+            lines,
+            line_ranges,
+            line_wraps,
+            current_line,
+            current_x,
+            current_y,
+            start_x,
+            width,
+            line_height,
+            break_long_words,
+            measured.source,
+            start..end,
+            token.widths,
+            char_base + start,
+            inline_index,
+            block_idx,
+            style,
+        );
     }
 }
 
@@ -483,7 +661,7 @@ fn push_reveal_tag(
         *current_y += line_height;
     }
     current_line.push(VisualRun {
-        text: label.to_string(),
+        text: label.into(),
         x: *current_x,
         width: tag_width,
         font_type: style.font_type,
@@ -643,11 +821,62 @@ struct ChecklistVisual {
     box_size: i32,
 }
 
+/// The text of a [`VisualRun`]: a slice of the text it was cut from, which
+/// all the runs cut from one text share. A layout places a run for every word,
+/// and copying each word into a string of its own — and freeing them all at the
+/// next layout — was most of the work of laying a long document out again.
+#[derive(Clone)]
+struct RunText {
+    source: Arc<str>,
+    start: u32,
+    end: u32,
+}
+
+impl RunText {
+    /// The `range` of `source`.
+    fn slice(source: &Arc<str>, range: std::ops::Range<usize>) -> Self {
+        debug_assert!(source.is_char_boundary(range.start) && source.is_char_boundary(range.end));
+        RunText {
+            source: Arc::clone(source),
+            start: range.start as u32,
+            end: range.end as u32,
+        }
+    }
+}
+
+impl std::ops::Deref for RunText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.source[self.start as usize..self.end as usize]
+    }
+}
+
+impl From<String> for RunText {
+    fn from(text: String) -> Self {
+        let source: Arc<str> = text.into();
+        let end = source.len();
+        RunText::slice(&source, 0..end)
+    }
+}
+
+impl From<&str> for RunText {
+    fn from(text: &str) -> Self {
+        RunText::slice(&Arc::from(text), 0..text.len())
+    }
+}
+
+impl fmt::Debug for RunText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
+    }
+}
+
 /// A visual run of text with styling
 #[derive(Debug, Clone)]
 struct VisualRun {
     /// Display text
-    text: String,
+    text: RunText,
     /// X position
     x: i32,
     /// Width of the text
@@ -719,6 +948,18 @@ pub struct Renderer {
     // `layout_leaves`. Precomputed at layout time because a bar's column depends on
     // the leaf's interleaved list nesting (see `quote_bar_positions`).
     layout_leaf_bars: Vec<Vec<i32>>,
+    // The edit revision `layout_leaves`/`layout_blocks` were projected at. The
+    // projection depends on the document alone, so a layout for another width
+    // or theme reuses it as long as the document hasn't been handed out for
+    // editing since — for a long document, a good part of a layout.
+    projected_revision: Option<u64>,
+    // The text runs of each block, parallel to `layout_blocks`, split into words
+    // and measured. A word is as wide at any width, so a layout for another width
+    // — a window being resized — only places the words again. Dropped along with
+    // the projection, and with the theme (`set_theme`) or the fonts
+    // (`invalidate_measurements`), whose sizes they were measured in.
+    measured_runs: Vec<BlockMeasures>,
+    measurements_valid: bool,
     layout_valid: bool,
     // Monotonic counter bumped every time mutable access to the editor is handed
     // out (i.e. on every potential document mutation). Consumers key derived,
@@ -768,6 +1009,9 @@ impl Renderer {
             rule_layouts: Vec::new(),
             layout_leaves: Vec::new(),
             layout_blocks: Vec::new(),
+            projected_revision: None,
+            measured_runs: Vec::new(),
+            measurements_valid: false,
             layout_leaf_bars: Vec::new(),
             layout_valid: false,
             edit_revision: 0,
@@ -803,6 +1047,17 @@ impl Renderer {
     /// the cached layout.
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
+        self.invalidate_measurements();
+    }
+
+    /// Measure the text again at the next layout. A layout for another width
+    /// keeps what the text measured at the last one, since the width of a word
+    /// doesn't change with it — but it does with the fonts: a frontend whose
+    /// [`RenderContext`] measures in other fonts than before, at the same sizes,
+    /// calls this. A new theme ([`set_theme`](Self::set_theme)) or document
+    /// measures again anyway.
+    pub fn invalidate_measurements(&mut self) {
+        self.measurements_valid = false;
         self.layout_valid = false;
     }
 
@@ -962,8 +1217,15 @@ impl Renderer {
 
         // Project the authoritative tdoc tree into a flat list of leaves (in document
         // order) and a parallel list of renderable blocks. `block_index` on layout lines
-        // is an index into these vecs.
-        let (leaves, blocks) = {
+        // is an index into these vecs. Kept from the last layout while the document is
+        // unchanged (see `projected_revision`).
+        let reprojected = self.projected_revision != Some(self.edit_revision);
+        let (leaves, blocks) = if !reprojected {
+            (
+                std::mem::take(&mut self.layout_leaves),
+                std::mem::take(&mut self.layout_blocks),
+            )
+        } else {
             let tdoc = self.editor.document();
             let leaves = tree_walk::enumerate_leaves(tdoc);
             let blocks: Vec<Block> = leaves
@@ -975,6 +1237,14 @@ impl Renderer {
                 .collect();
             (leaves, blocks)
         };
+
+        if reprojected || !self.measurements_valid {
+            self.measured_runs.truncate(blocks.len());
+            self.measured_runs.iter_mut().for_each(BlockMeasures::clear);
+            self.measured_runs
+                .resize_with(blocks.len(), BlockMeasures::default);
+            self.measurements_valid = true;
+        }
 
         let mut prev_bottom = 0;
         for block_idx in 0..blocks.len() {
@@ -1011,6 +1281,7 @@ impl Renderer {
 
         self.layout_leaves = leaves;
         self.layout_blocks = blocks;
+        self.projected_revision = Some(self.edit_revision);
         self.layout_leaf_bars = leaf_bars;
         self.layout_valid = true;
     }
@@ -1771,7 +2042,7 @@ impl Renderer {
                     let char_start = offset;
                     let char_end = offset + line_len;
                     let runs = vec![VisualRun {
-                        text: (*line).to_string(),
+                        text: (*line).into(),
                         x: code_start_x,
                         width: line_width,
                         font_type: f.font_type,
@@ -1940,7 +2211,7 @@ impl Renderer {
                 let label_x = start_x + label_left_pad;
                 let marker_run =
                     |text: String, x: i32, width: i32, color: u32, style: FontStyle| VisualRun {
-                        text,
+                        text: text.into(),
                         x,
                         width,
                         font_type: plain.font_type,
@@ -2012,6 +2283,7 @@ impl Renderer {
                     width - (content_start_x - start_x),
                     default_line_height,
                     false,
+                    true,
                     true,
                     ctx,
                 );
@@ -2239,6 +2511,9 @@ impl Renderer {
                             true,
                             // Tables are read-only; never reveal codes in cells.
                             false,
+                            // Every cell starts at offset 0 of the same block, so
+                            // cells can't be told apart in the kept measures.
+                            false,
                             ctx,
                         )
                         .lines
@@ -2307,6 +2582,7 @@ impl Renderer {
             width,
             line_height,
             false,
+            true,
             true,
             ctx,
         );
@@ -2487,8 +2763,20 @@ impl Renderer {
         line_height: i32,
         break_long_words: bool,
         allow_reveal: bool,
+        keep_measures: bool,
         ctx: &mut dyn RenderContext,
     ) -> InlineContentLayout {
+        // The block's text runs as measured by an earlier layout, and kept for
+        // the next (see `measured_runs`) — unless the caller lays out content
+        // that isn't the block's own text, as a table does each of its cells.
+        let mut kept = keep_measures
+            .then(|| self.measured_runs.get_mut(block_idx).map(std::mem::take))
+            .flatten();
+        let mut cache = RunCache {
+            block: kept.as_mut(),
+            next: 0,
+            scratch: BlockMeasures::default(),
+        };
         let mut lines: Vec<Vec<VisualRun>> = Vec::new();
         let mut line_wraps: Vec<bool> = Vec::new();
         let mut line_ranges: Vec<(usize, usize)> = Vec::new();
@@ -2567,6 +2855,13 @@ impl Renderer {
                             current_x = start_x;
                             current_y += line_height;
                         }
+                        let measured = cache.measured(
+                            ctx,
+                            text,
+                            line_offset,
+                            &style,
+                            self.theme.wrap_defer_trailing_space,
+                        );
                         layout_styled_text(
                             ctx,
                             &mut lines,
@@ -2579,8 +2874,7 @@ impl Renderer {
                             width,
                             line_height,
                             break_long_words,
-                            self.theme.wrap_defer_trailing_space,
-                            text,
+                            measured,
                             line_offset,
                             inline_idx,
                             block_idx,
@@ -2646,6 +2940,13 @@ impl Renderer {
                                     &opens,
                                 );
                             }
+                            let measured = cache.measured(
+                                ctx,
+                                &inner_text,
+                                char_offset,
+                                &style,
+                                self.theme.wrap_defer_trailing_space,
+                            );
                             layout_styled_text(
                                 ctx,
                                 &mut lines,
@@ -2658,8 +2959,7 @@ impl Renderer {
                                 width,
                                 line_height,
                                 break_long_words,
-                                self.theme.wrap_defer_trailing_space,
-                                &inner_text,
+                                measured,
                                 char_offset,
                                 inline_idx,
                                 block_idx,
@@ -2675,6 +2975,13 @@ impl Renderer {
                             .map(|c| c.to_plain_text())
                             .collect::<String>();
 
+                        let measured = cache.measured_token(
+                            ctx,
+                            &text,
+                            char_offset,
+                            &style,
+                            self.theme.wrap_defer_trailing_space,
+                        );
                         push_token_wrapped(
                             ctx,
                             &mut lines,
@@ -2687,8 +2994,9 @@ impl Renderer {
                             width,
                             line_height,
                             break_long_words,
-                            self.theme.wrap_defer_trailing_space,
-                            &text,
+                            measured.source,
+                            0..text.len(),
+                            measured.tokens[0].widths,
                             char_offset,
                             inline_idx,
                             block_idx,
@@ -2759,6 +3067,11 @@ impl Renderer {
                 char_offset,
                 false,
             );
+        }
+
+        drop(cache);
+        if let Some(runs) = kept {
+            self.measured_runs[block_idx] = runs;
         }
 
         InlineContentLayout {
@@ -3374,6 +3687,31 @@ impl Renderer {
     pub fn cursor_content_y(&self, ctx: &mut dyn RenderContext) -> Option<(i32, i32)> {
         let (_cx, cy, ch) = self.get_cursor_visual_position(ctx)?;
         Some((cy, ch))
+    }
+
+    /// The content-space `y` (top, before scroll is applied) and height of the
+    /// visual line holding `pos`, or `None` when `pos` isn't in the layout: the
+    /// counterpart of [`xy_to_position`](Self::xy_to_position), and of
+    /// [`cursor_content_y`](Self::cursor_content_y) for any position, without
+    /// moving the cursor there. Keeping the place shown in view while the width
+    /// changes is one use: the position at the top before the layout, its line
+    /// looked up again after. Call after [`draw`](Self::draw), so the layout is
+    /// current.
+    pub fn position_content_y(&self, pos: &DocumentPosition) -> Option<(i32, i32)> {
+        let block = self.index_for_path(&pos.path)?;
+        let in_block = || {
+            self.layout_lines
+                .iter()
+                .enumerate()
+                .filter(move |(_, line)| line.block_index == block)
+        };
+        // A position where a line wraps starts the next line: the line holding
+        // it, rather than the one it ends, if there is one. Else — the end of
+        // the block, an empty line — where the cursor would be.
+        in_block()
+            .find(|(_, line)| line.char_start <= pos.offset && pos.offset < line.char_end)
+            .or_else(|| in_block().find(|&(i, _)| self.offset_belongs_to_line(i, pos.offset)))
+            .map(|(_, line)| (line.y, line.height))
     }
 
     /// 1-based column of the cursor, measured from the start of its visual
@@ -3996,11 +4334,11 @@ mod tests {
     };
     use crate::tree_path::{DocumentPosition, TreePath};
     use crate::tree_walk;
-    use tdoc::Document;
     use tdoc::paragraph::{
         ChecklistItem, DefinitionItem, Paragraph, TableCell as TdocTableCell,
         TableRow as TdocTableRow,
     };
+    use tdoc::{Document, InlineStyle, Span};
 
     /// Build a single tdoc paragraph from a transient `Block` (test convenience).
     fn block_to_paragraph(block: &Block) -> Paragraph {
@@ -4069,6 +4407,10 @@ mod tests {
         rects: Vec<(i32, i32, i32, i32)>,
         /// Every text run drawn this pass, as `(text, x, y)`.
         texts: Vec<(String, i32, i32)>,
+        /// How many times text was measured.
+        measured: usize,
+        /// Measure text half again as wide, as other fonts would.
+        wide: bool,
     }
 
     impl TestRenderContext {
@@ -4101,8 +4443,10 @@ mod tests {
         }
 
         fn text_width(&mut self, text: &str, _font: FontType, _style: FontStyle, size: u8) -> f64 {
+            self.measured += 1;
             // Simplistic width model: proportional to character count and font size
-            text.chars().count() as f64 * (size as f64) * 0.6
+            let width = text.chars().count() as f64 * (size as f64) * 0.6;
+            if self.wide { width * 1.5 } else { width }
         }
 
         fn text_height(&self, _font: FontType, _style: FontStyle, size: u8) -> i32 {
@@ -4136,6 +4480,186 @@ mod tests {
         fn is_active(&self) -> bool {
             self.active
         }
+    }
+
+    /// Paragraphs with styled runs, a link, leading whitespace, a list and a
+    /// table: text that wraps differently at every width.
+    fn wrapping_document() -> Document {
+        let mut link = Span::new_styled(InlineStyle::Link)
+            .with_children(vec![Span::new_text("a link to follow")]);
+        link.link_target = Some("https://example.com".into());
+        let cell = |text: &str| TdocTableCell::new_data().with_content(vec![Span::new_text(text)]);
+        Document::new().with_paragraphs(vec![
+            Paragraph::new_text().with_content(vec![
+                Span::new_text("  Leading space, then words "),
+                Span::new_styled(InlineStyle::Bold)
+                    .with_children(vec![Span::new_text("set in bold")]),
+                Span::new_text(" and "),
+                link,
+                Span::new_text(", enough of them to wrap at a narrow width more than once."),
+            ]),
+            Paragraph::new_unordered_list().with_entries(vec![
+                vec![
+                    Paragraph::new_text()
+                        .with_content(vec![Span::new_text("an item that wraps when narrow too")]),
+                ],
+                vec![Paragraph::new_text().with_content(vec![Span::new_text("another")])],
+            ]),
+            Paragraph::new_table().with_rows(vec![
+                TdocTableRow::new().with_cells(vec![cell("one two three"), cell("four")]),
+            ]),
+            Paragraph::new_text().with_content(vec![Span::new_text("The end.")]),
+        ])
+    }
+
+    fn display_at_width(width: i32, ctx: &mut TestRenderContext) -> Renderer {
+        let mut display = Renderer::new(0, 0, width, 300);
+        display.editor_mut().set_document(wrapping_document());
+        display.draw(ctx);
+        display
+    }
+
+    /// The layout, compared by its debug form for want of `PartialEq`.
+    fn layout_of(display: &Renderer) -> String {
+        format!("{:?}{:?}", display.layout_lines, display.table_layouts)
+    }
+
+    #[test]
+    fn relayout_for_another_width_matches_a_fresh_layout() {
+        let mut ctx = TestRenderContext::new_with_focus();
+        let mut display = display_at_width(400, &mut ctx);
+        let wide = layout_of(&display);
+
+        for width in [157, 233, 400] {
+            display.resize(0, 0, width, 300);
+            display.draw(&mut ctx);
+            let fresh = display_at_width(width, &mut TestRenderContext::new_with_focus());
+            assert_eq!(layout_of(&display), layout_of(&fresh), "at width {width}");
+        }
+        assert_eq!(layout_of(&display), wide);
+    }
+
+    #[test]
+    fn relayout_of_raw_units_matches_a_fresh_layout() {
+        let source = "\
+Text with an ![image of something](a.png), <kbd>Ctrl</kbd>, <!-- a\ncomment --> and
+[a ![linked image](b.png) in a link](https://example.com).
+
+<div class=\"some wide block\">
+  <p>of HTML that wraps, with lines</p>
+  <p>of HTML that wraps, with lines</p>
+</div>
+
+The end.
+";
+        let document = tdoc::markdown::parse(std::io::Cursor::new(source)).unwrap();
+        let display_at = |width: i32, ctx: &mut TestRenderContext| {
+            let mut display = Renderer::new(0, 0, width, 300);
+            display.editor_mut().set_document(document.clone());
+            display.layout(ctx);
+            display
+        };
+        let mut ctx = TestRenderContext::new_with_focus();
+        let mut display = display_at(400, &mut ctx);
+        // Each line of a block of HTML starts a new one.
+        let block = display.layout_leaves.len() - 2;
+        let lines = display.layout_lines.iter();
+        assert!(lines.filter(|line| line.block_index == block).count() >= 4);
+
+        for width in [157, 233, 400] {
+            display.resize(0, 0, width, 300);
+            display.layout(&mut ctx);
+            let fresh = display_at(width, &mut TestRenderContext::new_with_focus());
+            assert_eq!(layout_of(&display), layout_of(&fresh), "at width {width}");
+        }
+
+        // Nothing is left to measure at a width where no word has to be broken.
+        display.resize(0, 0, 2000, 300);
+        display.layout(&mut ctx);
+        let before = ctx.measured;
+        display.resize(0, 0, 1000, 300);
+        display.layout(&mut ctx);
+        assert_eq!(ctx.measured, before);
+    }
+
+    #[test]
+    fn relayout_for_another_width_measures_the_words_only_once() {
+        let mut ctx = TestRenderContext::new_with_focus();
+        let mut display = Renderer::new(0, 0, 400, 300);
+        // The text paragraphs alone: list bullets and table cells are measured
+        // at every layout.
+        let mut doc = wrapping_document();
+        doc.paragraphs
+            .retain(|p| matches!(p, Paragraph::Text { .. }));
+        display.editor_mut().set_document(doc);
+        // Laid out alone, not drawn: drawing measures text of its own.
+        display.layout(&mut ctx);
+        let first = ctx.measured;
+        assert!(first > 0);
+
+        display.resize(0, 0, 157, 300);
+        display.layout(&mut ctx);
+        assert_eq!(ctx.measured, first);
+
+        // An edit measures the document again.
+        let _ = display.editor_mut();
+        let before = ctx.measured;
+        display.layout(&mut ctx);
+        assert_eq!(ctx.measured - before, first);
+    }
+
+    #[test]
+    fn position_content_y_finds_the_line_a_position_is_on() {
+        let mut ctx = TestRenderContext::new_with_focus();
+        let mut display = display_at_width(157, &mut ctx);
+        let cursor = display.editor().cursor().clone();
+        for line in display.layout_lines.clone() {
+            // A table's lines all hold offset 0 of its block: any position in it
+            // is on its first line.
+            if display.block_is_table(line.block_index) {
+                continue;
+            }
+            let pos = display.xy_to_position(line.base_x + 1, line.y - display.scroll_offset());
+            assert_eq!(
+                display.position_content_y(&pos),
+                Some((line.y, line.height)),
+                "{pos:?}"
+            );
+        }
+        // Without moving the cursor.
+        assert_eq!(display.editor().cursor(), cursor);
+
+        // The same place, after laying out for another width.
+        let pos = display.xy_to_position(0, display.layout_lines[3].y);
+        display.resize(0, 0, 400, 300);
+        display.draw(&mut ctx);
+        let (y, _) = display.position_content_y(&pos).unwrap();
+        let line = display
+            .layout_lines
+            .iter()
+            .find(|line| line.y == y)
+            .unwrap();
+        assert!((line.char_start..=line.char_end).contains(&pos.offset));
+    }
+
+    #[test]
+    fn invalidated_measurements_take_new_fonts() {
+        let mut ctx = TestRenderContext::new_with_focus();
+        let mut display = display_at_width(400, &mut ctx);
+
+        ctx.wide = true;
+        display.invalidate_measurements();
+        display.resize(0, 0, 233, 300);
+        display.draw(&mut ctx);
+
+        let fresh = display_at_width(
+            233,
+            &mut TestRenderContext {
+                wide: true,
+                ..TestRenderContext::new_with_focus()
+            },
+        );
+        assert_eq!(layout_of(&display), layout_of(&fresh));
     }
 
     fn make_display_with_block(block: Block) -> Renderer {
@@ -4517,7 +5041,7 @@ mod tests {
             .runs
             .iter()
             .filter(|r| r.reveal_tag.is_some())
-            .map(|r| (r.text.clone(), r.width))
+            .map(|r| (r.text.to_string(), r.width))
             .collect()
     }
 
@@ -4829,14 +5353,18 @@ mod tests {
             display
                 .layout_lines
                 .iter()
-                .map(|l| l.runs.iter().map(|r| r.text.clone()).collect::<String>())
+                .map(|l| l
+                    .runs
+                    .iter()
+                    .map(|r| r.text.to_string())
+                    .collect::<String>())
                 .collect::<Vec<_>>()
         );
         let text_of = |i: usize| -> String {
             display.layout_lines[i]
                 .runs
                 .iter()
-                .map(|r| r.text.clone())
+                .map(|r| r.text.to_string())
                 .collect()
         };
         assert_eq!(text_of(0), "• ");

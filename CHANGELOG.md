@@ -18,6 +18,13 @@ While pre-1.0, the minor version is bumped for breaking changes.
   deleted, but only as a whole. Typing next to a block of HTML starts a new
   paragraph. Images are drawn in the color of links, everything else in
   `Theme::raw_color`. (#19)
+- `Renderer::position_content_y(&pos)`: the content-space y and height of the
+  visual line holding a position, without moving the cursor there — the
+  counterpart of `xy_to_position`, for keeping the place shown in view as the
+  width changes. (#18)
+- `Renderer::invalidate_measurements()` has the text measured again at the
+  next layout, for a frontend whose `RenderContext` measures in other fonts at
+  the same sizes. (#16)
 
 ### Changed
 
@@ -26,6 +33,16 @@ While pre-1.0, the minor version is bumped for breaking changes.
   `raw_color`. (#19)
 - **Breaking:** images in Markdown documents are no longer links in the editor.
   (#19)
+- A layout cuts the runs it places out of their text rather than copying each
+  word into a string of its own, so laying a long document out again for a new
+  width allocates nothing per word: a third faster again on resize. (#17)
+- The words of a block are measured once and kept across layouts: a layout for
+  a new width only places them again, so a long document relayouts about a
+  third faster again as its window is resized. They are measured again when
+  the document, the theme or (see above) the fonts change. (#16)
+- A layout for a new width or theme reuses the last layout's projection of the
+  document into leaves and blocks while the document is unchanged, so a long
+  document relayouts about 30% faster as its window is resized. (#15)
 
 ## [0.6.1] - 2026-09-05
 

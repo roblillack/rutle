@@ -96,10 +96,13 @@ fn main() {
     println!("║          rutle performance (char-cell stub ctx)             ║");
     println!("╚══════════════════════════════════════════════════════════════╝");
     println!(
-        "{:>7} │ {:>12} │ {:>12} │ {:>12} │ {:>12}",
-        "paras", "layout(draw)", "edit+layout", "edit-only", "cursor-down"
+        "{:>7} │ {:>12} │ {:>12} │ {:>12} │ {:>12} │ {:>12}",
+        "paras", "layout(draw)", "resize", "edit+layout", "edit-only", "cursor-down"
     );
-    println!("{:─<8}┼{:─<14}┼{:─<14}┼{:─<14}┼{:─<14}", "", "", "", "", "");
+    println!(
+        "{:─<8}┼{:─<14}┼{:─<14}┼{:─<14}┼{:─<14}┼{:─<14}",
+        "", "", "", "", "", ""
+    );
 
     for (paras, iters) in [(10usize, 200usize), (100, 200), (1000, 50), (10000, 10)] {
         let md = make_markdown(paras, 10);
@@ -108,6 +111,16 @@ fn main() {
         let mut d = new_display(&md);
         let layout_ms = time_ms(iters, || {
             let _ = d.editor_mut(); // force re-layout
+            d.draw(&mut StubCtx);
+        });
+
+        // 1b. Relayout for a new width, as a window being resized does: the
+        // document is unchanged, only the wrapping moves.
+        let mut d = new_display(&md);
+        let mut wide = false;
+        let resize_ms = time_ms(iters, || {
+            wide = !wide;
+            d.resize(0, 0, if wide { 807 } else { 800 }, 600);
             d.draw(&mut StubCtx);
         });
 
@@ -131,8 +144,8 @@ fn main() {
         });
 
         println!(
-            "{:>7} │ {:>9.4} ms │ {:>9.4} ms │ {:>9.4} ms │ {:>9.4} ms",
-            paras, layout_ms, edit_layout_ms, edit_only_ms, cursor_ms
+            "{:>7} │ {:>9.4} ms │ {:>9.4} ms │ {:>9.4} ms │ {:>9.4} ms │ {:>9.4} ms",
+            paras, layout_ms, resize_ms, edit_layout_ms, edit_only_ms, cursor_ms
         );
     }
     println!();
