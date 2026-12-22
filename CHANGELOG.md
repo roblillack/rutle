@@ -31,9 +31,14 @@ While pre-1.0, the minor version is bumped for breaking changes.
   the same sizes. (#16)
 - `Editor::set_cursor_with_affinity(pos, affinity)`: put the caret on a certain side of
   a style boundary. (#24)
+- `Renderer::set_search_matches(matches, current)` highlights matches that a frontend
+  has found itself. These can be in tables, too. (#26)
 
 ### Changed
 
+- All search matches are highlighted. It used to be only the first one in every piece
+  of text with the same formatting. (#26)
+- **Breaking:** `SearchMatch` gained the field `cell`. (#26)
 - The two caret positions at the edge of a link make a difference for more than the
   look of the caret: text that is typed or pasted goes to the side the caret is on. It
   always used to end up outside, so there was no way to get text next to an image that

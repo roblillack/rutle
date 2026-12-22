@@ -17,6 +17,7 @@ use crate::render_context::RenderContext;
 use crate::render_context::{RevealTag, RevealTagKind};
 use crate::theme::{FontSettings, Theme};
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -29,6 +30,9 @@ pub struct SearchMatch {
     pub start_offset: usize,
     /// Character offset within the block where match ends (exclusive)
     pub end_offset: usize,
+    /// Row and column of the table cell the match is in, if the block is a table.
+    /// The offsets are within the text of the cell then.
+    pub cell: Option<(usize, usize)>,
 }
 
 /// Layout information for a rendered line
@@ -196,6 +200,7 @@ fn run_from_style(
         strikethrough: style.strikethrough,
         block_index: block_idx,
         char_range,
+        table_cell: None,
         inline_index: Some(inline_index),
         checklist: None,
         reveal_tag: None,
@@ -624,6 +629,7 @@ fn layout_styled_text(
             strikethrough: style.strikethrough,
             block_index: block_idx,
             char_range: (char_base, char_base + space_end),
+            table_cell: None,
             inline_index: Some(inline_index),
             checklist: None,
             reveal_tag: None,
@@ -744,6 +750,7 @@ fn push_reveal_tag(
         strikethrough: style.strikethrough,
         block_index: block_idx,
         char_range: (char_offset, char_offset),
+        table_cell: None,
         inline_index: None,
         checklist: None,
         reveal_tag: Some(match shape {
@@ -956,6 +963,8 @@ struct VisualRun {
     block_index: usize,
     /// Character range within block
     char_range: (usize, usize),
+    /// Row and column of the table cell this is in. The range is within it then.
+    table_cell: Option<(usize, usize)>,
     /// Inline content index (for link detection)
     inline_index: Option<usize>,
     /// Checklist rendering info (if this run is a checklist marker)
@@ -2200,6 +2209,7 @@ impl Renderer {
                         strikethrough: false,
                         block_index: block_idx,
                         char_range: (char_start, char_end),
+                        table_cell: None,
                         inline_index: None,
                         checklist: None,
                         reveal_tag: None,
@@ -2369,6 +2379,7 @@ impl Renderer {
                         strikethrough: false,
                         block_index: block_idx,
                         char_range: (0, 0),
+                        table_cell: None,
                         inline_index: None,
                         checklist: None,
                         reveal_tag: None,
@@ -2630,13 +2641,13 @@ impl Renderer {
         let mut row_y = Vec::with_capacity(rows.len() + 1);
         let mut current_y = y;
 
-        for row in rows {
+        for (row_idx, row) in rows.iter().enumerate() {
             row_y.push(current_y);
 
             // Wrap each cell to its column width, capturing its visual lines.
             let mut cell_lines: Vec<Vec<Vec<VisualRun>>> = Vec::with_capacity(column_count);
             for col in 0..column_count {
-                let lines = match row.cells.get(col) {
+                let mut lines = match row.cells.get(col) {
                     Some(cell) if !cell.content.is_empty() => {
                         let content = if cell.is_header {
                             bolden_inline(&cell.content)
@@ -2666,6 +2677,9 @@ impl Renderer {
                     }
                     _ => Vec::new(),
                 };
+                for run in lines.iter_mut().flatten() {
+                    run.table_cell = Some((row_idx, col));
+                }
                 cell_lines.push(lines);
             }
 
@@ -3686,40 +3700,21 @@ impl Renderer {
                     ctx.set_color(run.font_color); // Restore text color
                 }
 
-                // Draw search highlight (if run contains a search match)
+                // Draw search highlights (if run contains search matches)
                 // Draw BEFORE selection so selection takes priority
-                if let Some((search_start, search_end, is_current)) =
-                    self.get_run_search_highlight(run)
-                    && search_end > search_start
-                {
-                    let text_before = if search_start < run.text.len() {
-                        &run.text[..search_start]
-                    } else {
-                        &run.text
+                for (range, is_current) in self.get_run_search_highlights(run) {
+                    let mut width = |text: &str| {
+                        ctx.text_width(text, run.font_type, run.font_style, run.font_size) as i32
                     };
-                    let text_match = if search_end <= run.text.len() {
-                        &run.text[search_start..search_end]
-                    } else if search_start < run.text.len() {
-                        &run.text[search_start..]
-                    } else {
-                        ""
-                    };
-
-                    let before_width =
-                        ctx.text_width(text_before, run.font_type, run.font_style, run.font_size)
-                            as i32;
-                    let match_width =
-                        ctx.text_width(text_match, run.font_type, run.font_style, run.font_size)
-                            as i32;
+                    let before_width = width(&run.text[..range.start]);
+                    let match_width = width(&run.text[range]);
 
                     // Use different color for current match vs other matches
-                    let highlight_color = if is_current {
+                    ctx.set_color(if is_current {
                         self.theme.search_current_highlight_color
                     } else {
                         self.theme.search_highlight_color
-                    };
-
-                    ctx.set_color(highlight_color);
+                    });
                     ctx.draw_rect_filled(draw_x + before_width, line_top, match_width, line.height);
                     ctx.set_color(run.font_color); // Restore text color
                 }
@@ -4304,6 +4299,7 @@ impl Renderer {
                     block_index: block_idx,
                     start_offset,
                     end_offset,
+                    cell: None,
                 });
                 search_start = start_offset + 1; // Move past this match to find overlapping matches
             }
@@ -4316,6 +4312,16 @@ impl Renderer {
         }
 
         self.search_matches.len()
+    }
+
+    /// Highlight matches the frontend has found itself, instead of those of
+    /// [`search`](Self::search), for example to tell letter case apart or to
+    /// include tables. They have to be in document order, and set again when the
+    /// document changes. `current` is the index of the current match.
+    pub fn set_search_matches(&mut self, matches: Vec<SearchMatch>, current: Option<usize>) {
+        self.search_term.clear();
+        self.search_current_index = current.filter(|&index| index < matches.len());
+        self.search_matches = matches;
     }
 
     /// Clear the search state
@@ -4411,45 +4417,34 @@ impl Renderer {
         }
     }
 
-    /// Check if a visual run intersects with any search match.
-    /// Returns Some((start_offset_in_run, end_offset_in_run, is_current)) if there's an intersection.
-    fn get_run_search_highlight(&self, run: &VisualRun) -> Option<(usize, usize, bool)> {
-        if self.search_matches.is_empty() {
-            return None;
-        }
-
-        let current_idx = self.search_current_index;
-
-        for (idx, search_match) in self.search_matches.iter().enumerate() {
-            // Check if this match is in the same block as the run
-            if search_match.block_index != run.block_index {
-                continue;
-            }
-
-            // Check if match intersects with run's char range
-            let run_start = run.char_range.0;
-            let run_end = run.char_range.1;
-            let match_start = search_match.start_offset;
-            let match_end = search_match.end_offset;
-
-            // Check for intersection
-            if match_end <= run_start || match_start >= run_end {
-                continue;
-            }
-
-            // Calculate intersection within the run
-            let start_in_run = match_start
-                .saturating_sub(run_start)
-                .min(run_end - run_start);
-            let end_in_run = match_end.saturating_sub(run_start).min(run_end - run_start);
-
-            if end_in_run > start_in_run {
-                let is_current = current_idx == Some(idx);
-                return Some((start_in_run, end_in_run, is_current));
-            }
-        }
-
-        None
+    /// The parts of a visual run's text that are search matches, and whether they
+    /// belong to the current one, which comes last to be drawn above the others.
+    fn get_run_search_highlights(&self, run: &VisualRun) -> Vec<(Range<usize>, bool)> {
+        let (run_start, run_end) = run.char_range;
+        let first = self
+            .search_matches
+            .partition_point(|found| found.block_index < run.block_index);
+        let mut highlights: Vec<_> = self
+            .search_matches
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take_while(|(_, found)| found.block_index == run.block_index)
+            .filter(|(_, found)| found.cell == run.table_cell)
+            .filter_map(|(idx, found)| {
+                let start = found.start_offset.max(run_start);
+                let end = found.end_offset.min(run_end);
+                if start >= end {
+                    return None;
+                }
+                let range = start - run_start..end - run_start;
+                // Outdated matches might be anywhere.
+                run.text.get(range.clone())?;
+                Some((range, self.search_current_index == Some(idx)))
+            })
+            .collect();
+        highlights.sort_by_key(|&(_, is_current)| is_current);
+        highlights
     }
 }
 
@@ -5931,5 +5926,66 @@ The end.
         );
         // The text form replaces the drawn bar rather than doubling up on it.
         assert!(!ctx.rects.iter().any(|&(_, _, w, _)| w == content_w));
+    }
+
+    /// What is highlighted, as the texts of the matches and whether they are current.
+    fn highlighted(display: &Renderer) -> Vec<(String, bool)> {
+        let runs = display.layout_lines.iter().flat_map(|line| &line.runs);
+        runs.flat_map(|run| {
+            let highlights = display.get_run_search_highlights(run).into_iter();
+            highlights.map(|(range, is_current)| (run.text[range].to_string(), is_current))
+        })
+        .collect()
+    }
+
+    #[test]
+    fn all_search_matches_of_a_run_are_highlighted() {
+        let paragraph = Paragraph::new_text().with_content(vec![Span::new_text("one two one")]);
+        let mut display = Renderer::new(0, 0, 600, 200);
+        *display.editor_mut() = Editor::with_tdoc(Document::new().with_paragraphs(vec![paragraph]));
+        assert_eq!(display.search("one"), 2);
+        display.next_match();
+
+        let mut ctx = TestRenderContext::default();
+        display.draw(&mut ctx);
+        let one = |is_current| ("one".to_string(), is_current);
+        assert_eq!(highlighted(&display), [one(false), one(true)]);
+        let mut fills = ctx.rects.iter().skip(1).map(|&(x, _, w, _)| (x, w));
+        let (first, second) = (fills.next().unwrap(), fills.next().unwrap());
+        assert_eq!(first.1, second.1);
+        assert!(first.0 + first.1 < second.0);
+    }
+
+    #[test]
+    fn search_matches_can_be_set_and_be_in_tables() {
+        let cell = |text: &str| TdocTableCell::new_data().with_content(vec![Span::new_text(text)]);
+        let table = Paragraph::Table {
+            rows: vec![
+                TdocTableRow::new().with_cells(vec![cell("äb"), cell("äb")]),
+                TdocTableRow::new().with_cells(vec![cell("äb"), cell("x äb")]),
+            ],
+        };
+        let mut display = Renderer::new(0, 0, 600, 200);
+        *display.editor_mut() = Editor::with_tdoc(Document::new().with_paragraphs(vec![table]));
+        let found = |cell, start_offset, end_offset| SearchMatch {
+            block_index: 0,
+            start_offset,
+            end_offset,
+            cell: Some(cell),
+        };
+        // The last one isn't between two characters.
+        let matches = vec![
+            found((0, 1), 0, 3),
+            found((1, 1), 2, 4),
+            found((1, 1), 3, 4),
+        ];
+        display.set_search_matches(matches, Some(1));
+        display.draw(&mut TestRenderContext::default());
+        assert_eq!(
+            highlighted(&display),
+            [("äb".to_string(), false), ("ä".to_string(), true)]
+        );
+        display.clear_search();
+        assert!(highlighted(&display).is_empty());
     }
 }
