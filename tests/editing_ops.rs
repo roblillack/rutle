@@ -308,3 +308,70 @@ fn undo_redo_round_trips_an_edit() {
     assert!(e.redo());
     assert!(md(&e).contains("helloX"), "{}", md(&e));
 }
+
+// ----- heading levels and code languages ------------------------------------------
+
+#[test]
+fn all_heading_levels_can_be_set_and_split() {
+    for level in 1..=6u8 {
+        let marker = "#".repeat(level.into());
+        let mut e = editor_with("Title\n");
+        e.set_block_type(BlockType::Heading { level }).unwrap();
+        assert_eq!(e.current_block_type(), BlockType::Heading { level });
+        assert_eq!(md(&e), format!("{marker} Title\n"));
+
+        e.set_cursor(DocumentPosition::new(0, 2));
+        e.insert_text("x").unwrap();
+        e.insert_newline().unwrap();
+        assert_eq!(md(&e), format!("{marker} Tix\n\n{marker} tle\n"));
+        e.delete_backward().unwrap();
+        assert_eq!(md(&e), format!("{marker} Tixtle\n"));
+
+        e.set_block_type(BlockType::Paragraph).unwrap();
+        assert_eq!(md(&e), "Tixtle\n");
+    }
+}
+
+#[test]
+fn code_blocks_keep_their_language() {
+    let source = "```rust\nlet a;\n```\n";
+    let mut e = editor_with(source);
+    let rust = Some("rust".to_string());
+    assert_eq!(
+        e.current_block_type(),
+        BlockType::CodeBlock { language: rust }
+    );
+    e.set_cursor(DocumentPosition::new(0, 0));
+    e.insert_text("x").unwrap();
+    e.delete_backward().unwrap();
+    assert_eq!(md(&e), source);
+    // Making it what it already is changes nothing.
+    e.set_block_type(BlockType::CodeBlock { language: None })
+        .unwrap();
+    assert_eq!(md(&e), source);
+
+    e.select_all();
+    let copied = e.get_selection_document().expect("a copied document");
+    assert_eq!(document_to_markdown(&copied), source);
+}
+
+#[test]
+fn the_language_can_be_changed_everywhere() {
+    for (source, expected) in [
+        ("```\na\n```\n", "```sh\na\n```\n"),
+        ("```rust\na\n```\n", "```sh\na\n```\n"),
+        ("- ```\n  a\n  ```\n", "- ```sh\n  a\n  ```\n"),
+        ("> ```\n> a\n> ```\n", "> ```sh\n> a\n> ```\n"),
+    ] {
+        let mut e = editor_with(source);
+        e.set_code_language(Some("sh")).unwrap();
+        assert_eq!(e.code_language(), Some("sh"));
+        assert_eq!(md(&e), expected);
+        e.set_code_language(None).unwrap();
+        assert_eq!(e.code_language(), None);
+        assert_eq!(md(&e), expected.replace("sh", ""));
+    }
+    let mut e = editor_with("Text\n");
+    assert!(e.set_code_language(Some("sh")).is_err());
+    assert_eq!(e.code_language(), None);
+}

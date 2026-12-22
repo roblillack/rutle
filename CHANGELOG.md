@@ -12,6 +12,10 @@ While pre-1.0, the minor version is bumped for breaking changes.
 
 ### Added
 
+- Headings of level 4 to 6, and the language of code blocks: it is reported in
+  `BlockType::CodeBlock`, survives editing, and is shown in the upper fence.
+  `Editor::code_language()` and `Editor::set_code_language()` read and change
+  it. (#21)
 - Markup that `tdoc` has no equivalent for survives editing. Images, HTML tags,
   comments, footnote references and blocks of HTML in Markdown documents are *raw
   units* now: the caret steps over them, and they can be selected, styled and
@@ -40,6 +44,8 @@ While pre-1.0, the minor version is bumped for breaking changes.
 - `Editor::cursor_inline_labels()` tells which side of a link's tag the caret is on when
   reveal codes are shown. (#24)
 - Text that is pasted into the middle of a link no longer splits it. (#24)
+- **Breaking:** `Theme` gained the fields `header_level_4` to `header_level_6`,
+  and `ParaKind::CodeBlock` the field `language`. (#21)
 - **Breaking:** the `tdoc` dependency is now `0.13`. (#19)
 - **Breaking:** `TextRun` gained the field `raw`, and `Theme` the field
   `raw_color`. (#19)

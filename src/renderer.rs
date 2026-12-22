@@ -1984,7 +1984,10 @@ impl Renderer {
                 let header_font = match level {
                     1 => self.theme.header_level_1,
                     2 => self.theme.header_level_2,
-                    _ => self.theme.header_level_3,
+                    3 => self.theme.header_level_3,
+                    4 => self.theme.header_level_4,
+                    5 => self.theme.header_level_5,
+                    _ => self.theme.header_level_6,
                 };
                 let height =
                     (((header_font.font_size as f32) * 1.3) as i32).max(default_line_height);
@@ -2789,7 +2792,10 @@ impl Renderer {
             BlockType::Heading { level } => match level {
                 1 => self.theme.header_level_1,
                 2 => self.theme.header_level_2,
-                _ => self.theme.header_level_3,
+                3 => self.theme.header_level_3,
+                4 => self.theme.header_level_4,
+                5 => self.theme.header_level_5,
+                _ => self.theme.header_level_6,
             },
             BlockType::BlockQuote => self.theme.quote_text,
             BlockType::CodeBlock { .. } => self.theme.code_text,
@@ -3183,7 +3189,7 @@ impl Renderer {
     /// Draw classic-Pure code fences: a full-content-width rule above the first
     /// and below the last line of every code block. The rule rows live in the
     /// block's `code_block_padding`, so they neither count as content lines nor
-    /// collide with the code text.
+    /// collide with the code text. The upper one shows the language.
     fn draw_code_fences(&self, ctx: &mut dyn RenderContext) {
         if !self.theme.code_block_fence {
             return;
@@ -3201,15 +3207,31 @@ impl Renderer {
         let mut block = usize::MAX;
         let mut first_y = 0;
         let mut last_y = 0;
-        let flush = |display: &Self, top: i32, bottom: i32, ctx: &mut dyn RenderContext| {
-            for rule_y in [top, bottom] {
+        let flush = |display: &Self, block: usize, ctx: &mut dyn RenderContext, ys: [i32; 2]| {
+            let language = match &display.layout_blocks[block].block_type {
+                BlockType::CodeBlock { language } => language.as_deref(),
+                _ => None,
+            };
+            let upper_rule = match language {
+                Some(language) => {
+                    let mut text = format!("-- {language} ");
+                    let mut width = |text: &str| {
+                        ctx.text_width(text, f.font_type, f.font_style, f.font_size) as i32
+                    };
+                    while width(&text) > content_right - content_left && text.pop().is_some() {}
+                    let used = (width(&text) + cell - 1) / cell;
+                    text + &"-".repeat(count.saturating_sub(used as usize))
+                }
+                None => rule.clone(),
+            };
+            for (rule_y, rule) in ys.into_iter().zip([&upper_rule, &rule]) {
                 if rule_y < viewport_top || rule_y > viewport_bottom {
                     continue;
                 }
                 ctx.set_font(f.font_type, FontStyle::Regular, f.font_size);
                 ctx.set_color(display.theme.structural_color);
                 ctx.draw_text(
-                    &rule,
+                    rule,
                     display.x + content_left,
                     display.y + rule_y - display.scroll_offset,
                 );
@@ -3227,12 +3249,11 @@ impl Renderer {
             }
             if line.block_index != block {
                 if block != usize::MAX {
-                    flush(
-                        self,
+                    let ys = [
                         first_y - self.theme.line_height,
                         last_y + self.theme.line_height,
-                        ctx,
-                    );
+                    ];
+                    flush(self, block, ctx, ys);
                 }
                 block = line.block_index;
                 first_y = line.y;
@@ -3240,12 +3261,11 @@ impl Renderer {
             last_y = line.y;
         }
         if block != usize::MAX {
-            flush(
-                self,
+            let ys = [
                 first_y - self.theme.line_height,
                 last_y + self.theme.line_height,
-                ctx,
-            );
+            ];
+            flush(self, block, ctx, ys);
         }
     }
 
@@ -4345,12 +4365,10 @@ mod tests {
         let spans = inline_to_spans(&block.content);
         match &block.block_type {
             BlockType::Paragraph => Paragraph::new_text().with_content(spans),
-            BlockType::Heading { level } => match level {
-                1 => Paragraph::new_header1().with_content(spans),
-                2 => Paragraph::new_header2().with_content(spans),
-                _ => Paragraph::new_header3().with_content(spans),
-            },
-            BlockType::CodeBlock { .. } => Paragraph::new_code_block().with_content(spans),
+            BlockType::Heading { level } => Paragraph::new_header(*level).with_content(spans),
+            BlockType::CodeBlock { language } => Paragraph::new_code_block()
+                .with_language(language.as_deref())
+                .with_content(spans),
             BlockType::BlockQuote => Paragraph::new_quote()
                 .with_children(vec![Paragraph::new_text().with_content(spans)]),
             BlockType::ListItem {
@@ -4374,9 +4392,9 @@ mod tests {
                         cells: r
                             .cells
                             .iter()
-                            .map(|c| TdocTableCell {
-                                is_header: c.is_header,
-                                content: inline_to_spans(&c.content),
+                            .map(|c| {
+                                TdocTableCell::new(c.is_header)
+                                    .with_content(inline_to_spans(&c.content))
                             })
                             .collect(),
                     })
@@ -5320,6 +5338,43 @@ The end.
         display.layout(&mut ctx);
         let (x, _, _) = display.get_cursor_visual_position(&mut ctx).unwrap();
         assert_eq!(x, display.theme.padding_horizontal + 10);
+    }
+
+    #[test]
+    fn upper_code_fence_shows_the_language() {
+        let fences = |language: Option<&str>| {
+            let mut block = Block::new(BlockType::CodeBlock {
+                language: language.map(str::to_string),
+            });
+            block
+                .content
+                .push(InlineContent::Text(TextRun::plain("code")));
+            let mut display = make_display_with_block(block);
+            display.theme.code_block_fence = true;
+            display.theme.code_block_padding = display.theme.line_height;
+            // All characters have a width of 6 then.
+            display.theme.code_text.font_size = 10;
+            let mut ctx = TestRenderContext::new_with_focus();
+            display.draw(&mut ctx);
+            let mut fences: Vec<_> = ctx.texts.into_iter().filter(|t| t.0 != "code").collect();
+            fences.sort_by_key(|text| text.2);
+            let lines = fences.into_iter().map(|(text, _, _)| text);
+            lines.collect::<Vec<_>>()
+        };
+
+        let plain = fences(None);
+        assert_eq!(plain.len(), 2);
+        assert_eq!(plain[0], plain[1]);
+        assert!(plain[0].chars().all(|ch| ch == '-'));
+
+        let named = fences(Some("rust"));
+        assert!(named[0].starts_with("-- rust ---"), "{named:?}");
+        assert_eq!(named[0].len(), plain[0].len());
+        assert_eq!(named[1], plain[1]);
+
+        // Never wider than the other one.
+        let long = fences(Some(&"x".repeat(1000)));
+        assert_eq!(long[0].len(), plain[0].len());
     }
 
     #[test]
