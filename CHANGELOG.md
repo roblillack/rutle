@@ -10,8 +10,18 @@ While pre-1.0, the minor version is bumped for breaking changes.
 
 ## [Unreleased] - ReleaseDate
 
+### Added
+
+- `Renderer::invalidate_measurements()` has the text measured again at the
+  next layout, for a frontend whose `RenderContext` measures in other fonts at
+  the same sizes. (#16)
+
 ### Changed
 
+- The words of a block are measured once and kept across layouts: a layout for
+  a new width only places them again, so a long document relayouts about a
+  third faster again as its window is resized. They are measured again when
+  the document, the theme or (see above) the fonts change. (#16)
 - A layout for a new width or theme reuses the last layout's projection of the
   document into leaves and blocks while the document is unchanged, so a long
   document relayouts about 30% faster as its window is resized. (#15)
