@@ -1715,10 +1715,10 @@ impl Editor {
             let runs = extract_inline_range(&content, from, to);
             let spans = inline_to_spans(&runs);
             let paragraph = match self.block_type_at(path) {
-                BlockType::Heading { level: 1 } => Paragraph::new_header1(),
-                BlockType::Heading { level: 2 } => Paragraph::new_header2(),
-                BlockType::Heading { .. } => Paragraph::new_header3(),
-                BlockType::CodeBlock { .. } => Paragraph::new_code_block(),
+                BlockType::Heading { level } => Paragraph::new_header(level),
+                BlockType::CodeBlock { language } => {
+                    Paragraph::new_code_block().with_language(language.as_deref())
+                }
                 // Paragraph, BlockQuote, ListItem, Table: emit as plain text for
                 // now (see phase2 note above).
                 _ => Paragraph::new_text(),
@@ -2070,6 +2070,21 @@ impl Editor {
         }
     }
 
+    /// The language of the code block at the cursor.
+    pub fn code_language(&self) -> Option<&str> {
+        tree_walk::code_language(&self.tdoc, &self.cursor.path)
+    }
+
+    /// Set the language of the code block at the cursor, or remove it.
+    pub fn set_code_language(&mut self, language: Option<&str>) -> EditResult {
+        let path = self.cursor.path.clone();
+        if !tree_edit::set_code_language(&mut self.tdoc, &path, language) {
+            return Err(EditError::InvalidPosition);
+        }
+        self.trigger_paragraph_change();
+        Ok(())
+    }
+
     /// Set the block type of the cursor's *pseudo-leaf* (the effective block per the block
     /// model). A single-text-child container behaves like a leaf of its own type, so a
     /// block-type change there acts on the container; otherwise the change acts on the
@@ -2133,12 +2148,11 @@ impl Editor {
                     self.apply_variant_over_selection(|s| Paragraph::new_text().with_content(s))
                 }
             }
-            BlockType::Heading { level } => {
-                let level = level.clamp(1, 3);
-                self.apply_variant_over_selection(move |s| make_header(level, s))
-            }
-            BlockType::CodeBlock { .. } => {
-                self.apply_variant_over_selection(|s| Paragraph::new_code_block().with_content(s))
+            BlockType::Heading { level } => self.apply_variant_over_selection(move |s| {
+                Paragraph::new_header(level).with_content(s)
+            }),
+            BlockType::CodeBlock { language } => {
+                self.apply_variant_over_selection(|s| code_block(language.as_deref(), s))
             }
             BlockType::BlockQuote => self.toggle_quote(),
             BlockType::ListItem {
@@ -2244,13 +2258,12 @@ impl Editor {
                     return Ok(());
                 }
                 match block_type {
-                    BlockType::Heading { level } => {
-                        let level = level.clamp(1, 3);
-                        self.apply_variant_over_selection(move |s| make_header(level, s))
-                    }
-                    BlockType::CodeBlock { .. } => self.apply_variant_over_selection(|s| {
-                        Paragraph::new_code_block().with_content(s)
+                    BlockType::Heading { level } => self.apply_variant_over_selection(move |s| {
+                        Paragraph::new_header(level).with_content(s)
                     }),
+                    BlockType::CodeBlock { language } => {
+                        self.apply_variant_over_selection(|s| code_block(language.as_deref(), s))
+                    }
                     _ => Ok(()),
                 }
             }
@@ -2463,13 +2476,12 @@ impl Editor {
                     self.convert_pseudo_leaf(&path, |s| Paragraph::new_text().with_content(s));
                 }
                 BlockType::Heading { level } => {
-                    let level = level.clamp(1, 3);
-                    self.convert_pseudo_leaf(&path, move |s| make_header(level, s));
-                }
-                BlockType::CodeBlock { .. } => {
-                    self.convert_pseudo_leaf(&path, |s| {
-                        Paragraph::new_code_block().with_content(s)
+                    self.convert_pseudo_leaf(&path, move |s| {
+                        Paragraph::new_header(level).with_content(s)
                     });
+                }
+                BlockType::CodeBlock { ref language } => {
+                    self.convert_pseudo_leaf(&path, |s| code_block(language.as_deref(), s));
                 }
                 _ => {}
             }
@@ -3618,13 +3630,10 @@ fn is_word_break(ch: char) -> bool {
     ch.is_whitespace() || ch.is_ascii_punctuation()
 }
 
-fn make_header(level: u8, spans: Vec<Span>) -> Paragraph {
-    match level {
-        1 => Paragraph::new_header1(),
-        2 => Paragraph::new_header2(),
-        _ => Paragraph::new_header3(),
-    }
-    .with_content(spans)
+fn code_block(language: Option<&str>, spans: Vec<Span>) -> Paragraph {
+    Paragraph::new_code_block()
+        .with_language(language)
+        .with_content(spans)
 }
 
 /// The top-level paragraph index a path addresses, if it is a top-level leaf.
