@@ -10,6 +10,8 @@ While pre-1.0, the minor version is bumped for breaking changes.
 
 ## [Unreleased] - ReleaseDate
 
+## [0.7.0] - 2026-12-23
+
 ### Added
 
 - Headings of level 4 to 6, and the language of code blocks: it is reported in
@@ -526,7 +528,8 @@ across multiple tools.
   metric regimes, plus layout/edit performance benchmarks.
 
 <!-- next-url -->
-[Unreleased]: https://github.com/roblillack/rutle/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/roblillack/rutle/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/roblillack/rutle/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/roblillack/rutle/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/roblillack/rutle/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/roblillack/rutle/compare/v0.4.1...v0.5.0
