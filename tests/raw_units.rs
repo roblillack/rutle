@@ -122,7 +122,7 @@ fn units_can_be_styled_and_linked() {
     editor.select_all();
     editor.toggle_bold().unwrap();
     assert_eq!(save(&editor), "**a ![b c](d)**\n");
-    assert_eq!(editor.cursor_inline_labels(), ["Bold", "Image"]);
+    assert_eq!(editor.cursor_inline_labels(), ["Bold"]);
     editor.wrap_selection_in_link("e").unwrap();
     assert_eq!(save(&editor), "[**a ![b c](d)**](e)\n");
 
@@ -193,4 +193,23 @@ impl TextLen for Editor {
         self.move_cursor_to_line_end();
         self.cursor().offset
     }
+}
+
+#[test]
+fn the_label_of_a_linked_unit_depends_on_the_side_of_the_link() {
+    let labels = |has_stops, reveal_codes, count| {
+        let mut editor = open("[![b](i)](u)\n");
+        editor.set_style_boundary_stops(has_stops);
+        editor.set_reveal_codes(reveal_codes);
+        let mut labels = Vec::new();
+        for _ in 0..count {
+            labels.push(editor.cursor_inline_labels().join(" "));
+            editor.move_cursor_right();
+        }
+        labels
+    };
+    let expected = ["", "Link Image", "Link", ""];
+    assert_eq!(labels(true, false, 4), expected);
+    assert_eq!(labels(false, true, 4), expected);
+    assert_eq!(labels(false, false, 2), ["Link Image", "Link"]);
 }

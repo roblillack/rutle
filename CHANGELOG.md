@@ -33,9 +33,21 @@ While pre-1.0, the minor version is bumped for breaking changes.
   a style boundary. (#24)
 - `Renderer::set_search_matches(matches, current)` highlights matches that a frontend
   has found itself. These can be in tables, too. (#26)
+- Alerts (`> [!NOTE]` in Markdown): `BlockType::Alert`, `Editor::set_alert()`, and
+  `Editor::cursor_alert()`. Both parts of a split alert keep its kind.
+  `Theme::alert_colors` gives alerts a bar with a color for each kind, and a title that is
+  not part of the text. (#29)
+- Footnotes: `Paragraph::Footnote` is kept at the end of the document, out of reach of the
+  caret, and references to footnotes are units like raw markup, shown as `[^]`. With
+  `Theme::footnote_color` set, the footnotes are shown below the text, and references are
+  their superscript numbers. The `footnotes` module reads and changes them. Copied text takes its footnotes along, and
+  `Editor::adopt_footnotes()` does so for a frontend that inserts text on its own. (#29)
+- `tree_edit::para_at()` returns the paragraph at a path. (#29)
 
 ### Changed
 
+- **Breaking:** `Theme` gained the fields `alert_colors` and `footnote_color`, and
+  `BlockType` the variant `Alert`. (#29)
 - Tables behave like a paragraph with a single character: Delete removes the table the
   caret is on, and Backspace the one right above. Backspace on a table deletes the last
   character above it, or the paragraph there if it is empty. The caret is drawn at the
@@ -75,6 +87,9 @@ While pre-1.0, the minor version is bumped for breaking changes.
 
 ### Fixed
 
+- List items that start with a quote have a marker, and the bars of quotes in list items
+  are always where the text of the item starts. They used to be in the wrong place next to
+  wide markers and nested lists. `LeafInfo::quote_markers` has these markers. (#29)
 - A table that is the first thing in a list item is drawn next to the marker of the item,
   instead of only the marker, and `tree_walk::leaf_block_type` reports it as a table.
   Other tables in list items are aligned with the text of the item. (#28)

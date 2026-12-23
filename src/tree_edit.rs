@@ -7,7 +7,7 @@
 
 use tdoc::Document;
 use tdoc::inline::Span;
-use tdoc::paragraph::{ChecklistItem, DefinitionItem, Paragraph};
+use tdoc::paragraph::{AlertKind, ChecklistItem, DefinitionItem, Paragraph};
 
 use super::inline_convert::inline_to_spans;
 use super::structured_document::{Block, InlineContent};
@@ -29,9 +29,10 @@ fn node_at_mut<'a>(doc: &'a mut Document, path: &TreePath) -> Option<NodeMut<'a>
     let mut cur = NodeMut::Para(doc.paragraphs.get_mut(*i)?);
     for seg in segs {
         cur = match (cur, seg) {
-            (NodeMut::Para(Paragraph::Quote { children }), PathSegment::QuoteChild(c)) => {
-                NodeMut::Para(children.get_mut(*c)?)
-            }
+            (
+                NodeMut::Para(Paragraph::Quote { children } | Paragraph::Alert { children, .. }),
+                PathSegment::QuoteChild(c),
+            ) => NodeMut::Para(children.get_mut(*c)?),
             (
                 NodeMut::Para(
                     Paragraph::OrderedList { entries } | Paragraph::UnorderedList { entries },
@@ -72,9 +73,10 @@ fn node_at<'a>(doc: &'a Document, path: &TreePath) -> Option<NodeRef<'a>> {
     let mut cur = NodeRef::Para(doc.paragraphs.get(*i)?);
     for seg in segs {
         cur = match (cur, seg) {
-            (NodeRef::Para(Paragraph::Quote { children }), PathSegment::QuoteChild(c)) => {
-                NodeRef::Para(children.get(*c)?)
-            }
+            (
+                NodeRef::Para(Paragraph::Quote { children } | Paragraph::Alert { children, .. }),
+                PathSegment::QuoteChild(c),
+            ) => NodeRef::Para(children.get(*c)?),
             (
                 NodeRef::Para(
                     Paragraph::OrderedList { entries } | Paragraph::UnorderedList { entries },
@@ -212,7 +214,10 @@ pub fn split_leaf(doc: &mut Document, path: &TreePath, offset: usize) -> Option<
             Some(TreePath::root(i + 1))
         }
         PathSegment::QuoteChild(c) => {
-            if let NodeMut::Para(Paragraph::Quote { children }) = node_at_mut(doc, &pp)? {
+            if let NodeMut::Para(
+                Paragraph::Quote { children } | Paragraph::Alert { children, .. },
+            ) = node_at_mut(doc, &pp)?
+            {
                 let new = same_kind_paragraph(children.get(c)?, &right);
                 children.insert(c + 1, new);
                 Some(pp.child(PathSegment::QuoteChild(c + 1)))
@@ -542,7 +547,10 @@ pub fn remove_node_at(doc: &mut Document, path: &TreePath) {
         }
         PathSegment::QuoteChild(c) => {
             let mut empty = false;
-            if let Some(NodeMut::Para(Paragraph::Quote { children })) = node_at_mut(doc, &pp) {
+            if let Some(NodeMut::Para(
+                Paragraph::Quote { children } | Paragraph::Alert { children, .. },
+            )) = node_at_mut(doc, &pp)
+            {
                 if c < children.len() {
                     children.remove(c);
                     join_definition_lists_at(children, c);
@@ -1004,10 +1012,36 @@ impl ListKind {
     }
 }
 
+/// Give alerts without any text an empty paragraph, so that there is a place for the caret.
+pub(crate) fn fill_empty_alerts(paragraphs: &mut [Paragraph]) {
+    for paragraph in paragraphs {
+        match paragraph {
+            Paragraph::Quote { children } => fill_empty_alerts(children),
+            Paragraph::Alert { children, .. } => {
+                if children.is_empty() {
+                    children.push(Paragraph::new_text());
+                }
+                fill_empty_alerts(children);
+            }
+            Paragraph::OrderedList { entries } | Paragraph::UnorderedList { entries } => {
+                entries
+                    .iter_mut()
+                    .for_each(|entry| fill_empty_alerts(entry));
+            }
+            Paragraph::DefinitionList { items } => {
+                for item in items {
+                    fill_empty_alerts(&mut item.definition);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Immutably descend to the `Paragraph` at `path` (through quotes, lists and definitions).
 /// Returns `None` if the path leaves the paragraph tree (e.g. into a checklist item or a
 /// definition's term, neither of which is a `Paragraph`).
-fn para_at<'a>(doc: &'a Document, path: &TreePath) -> Option<&'a Paragraph> {
+pub fn para_at<'a>(doc: &'a Document, path: &TreePath) -> Option<&'a Paragraph> {
     let mut segs = path.0.iter();
     let PathSegment::Paragraph(i) = segs.next()? else {
         return None;
@@ -1015,7 +1049,10 @@ fn para_at<'a>(doc: &'a Document, path: &TreePath) -> Option<&'a Paragraph> {
     let mut cur = doc.paragraphs.get(*i)?;
     for seg in segs {
         cur = match (cur, seg) {
-            (Paragraph::Quote { children }, PathSegment::QuoteChild(c)) => children.get(*c)?,
+            (
+                Paragraph::Quote { children } | Paragraph::Alert { children, .. },
+                PathSegment::QuoteChild(c),
+            ) => children.get(*c)?,
             (
                 Paragraph::OrderedList { entries } | Paragraph::UnorderedList { entries },
                 PathSegment::ListEntry { entry, para },
@@ -1158,7 +1195,9 @@ fn dissolve_itemless_containers(paragraphs: Vec<Paragraph>) -> Vec<Paragraph> {
     let mut out: Vec<Paragraph> = Vec::new();
     for p in paragraphs {
         match p {
-            Paragraph::Quote { children } => out.extend(dissolve_itemless_containers(children)),
+            Paragraph::Quote { children } | Paragraph::Alert { children, .. } => {
+                out.extend(dissolve_itemless_containers(children))
+            }
             // A definition can hold a quote (or another definition list) of its own, so the
             // lifted paragraphs go through the same pass again.
             Paragraph::DefinitionList { items } => out.extend(dissolve_itemless_containers(
@@ -1280,7 +1319,9 @@ pub(crate) fn paragraphs_as_spans(paragraphs: &[Paragraph]) -> Vec<Span> {
     }
     fn walk(out: &mut Vec<Span>, p: &Paragraph) {
         match p {
-            Paragraph::Quote { children } => children.iter().for_each(|c| walk(out, c)),
+            Paragraph::Quote { children } | Paragraph::Alert { children, .. } => {
+                children.iter().for_each(|c| walk(out, c))
+            }
             Paragraph::OrderedList { entries } | Paragraph::UnorderedList { entries } => entries
                 .iter()
                 .flat_map(|e| e.iter())
@@ -1572,7 +1613,7 @@ fn container_splice(
             Some(i)
         }
         PathSegment::QuoteChild(c) => match node_at_mut(doc, &parent_path(node_path))? {
-            NodeMut::Para(Paragraph::Quote { children }) => {
+            NodeMut::Para(Paragraph::Quote { children } | Paragraph::Alert { children, .. }) => {
                 if c >= children.len() {
                     return None;
                 }
@@ -1630,7 +1671,9 @@ pub fn move_sibling(doc: &mut Document, path: &TreePath, up: bool) -> Option<Tre
             Some(TreePath::root(target))
         }
         PathSegment::QuoteChild(c) => {
-            let NodeMut::Para(Paragraph::Quote { children }) = node_at_mut(doc, &parent)? else {
+            let NodeMut::Para(Paragraph::Quote { children } | Paragraph::Alert { children, .. }) =
+                node_at_mut(doc, &parent)?
+            else {
                 return None;
             };
             let target = sibling_target(c, children.len(), up)?;
@@ -1745,7 +1788,7 @@ fn list_child_count(doc: &Document, list_path: &TreePath) -> Option<usize> {
 /// items); `0` for a non-container.
 fn container_child_count(p: &Paragraph) -> usize {
     match p {
-        Paragraph::Quote { children } => children.len(),
+        Paragraph::Quote { children } | Paragraph::Alert { children, .. } => children.len(),
         Paragraph::OrderedList { entries } | Paragraph::UnorderedList { entries } => entries.len(),
         Paragraph::Checklist { items } => items.len(),
         _ => 0,
@@ -1756,7 +1799,7 @@ fn container_child_count(p: &Paragraph) -> usize {
 /// non-container. List/checklist children carry `para = 0`; callers restore `para` if needed.
 fn child_segment_for(p: &Paragraph, idx: usize) -> Option<PathSegment> {
     match p {
-        Paragraph::Quote { .. } => Some(PathSegment::QuoteChild(idx)),
+        Paragraph::Quote { .. } | Paragraph::Alert { .. } => Some(PathSegment::QuoteChild(idx)),
         Paragraph::OrderedList { .. } | Paragraph::UnorderedList { .. } => {
             Some(PathSegment::ListEntry {
                 entry: idx,
@@ -2045,7 +2088,9 @@ pub fn container_child_count_at(doc: &Document, container_path: &TreePath) -> Op
             Paragraph::OrderedList { entries } | Paragraph::UnorderedList { entries },
         ) => entries.len(),
         NodeRef::Para(Paragraph::Checklist { items }) => items.len(),
-        NodeRef::Para(Paragraph::Quote { children }) => children.len(),
+        NodeRef::Para(Paragraph::Quote { children } | Paragraph::Alert { children, .. }) => {
+            children.len()
+        }
         NodeRef::Check(item) => item.children.len(),
         _ => return None,
     })
@@ -2088,7 +2133,9 @@ pub fn rotate_children(
             Paragraph::OrderedList { entries } | Paragraph::UnorderedList { entries },
         )) => rotate_run(entries, first, last, up),
         Some(NodeMut::Para(Paragraph::Checklist { items })) => rotate_run(items, first, last, up),
-        Some(NodeMut::Para(Paragraph::Quote { children })) => rotate_run(children, first, last, up),
+        Some(NodeMut::Para(Paragraph::Quote { children } | Paragraph::Alert { children, .. })) => {
+            rotate_run(children, first, last, up)
+        }
         Some(NodeMut::Check(item)) => rotate_run(&mut item.children, first, last, up),
         _ => false,
     }
@@ -2136,7 +2183,7 @@ pub fn move_block_range(
             | Paragraph::UnorderedList { .. }
             | Paragraph::Checklist { .. },
         ) => cross_out_list_run(doc, container_path, first, last, count, up),
-        NodeRef::Para(Paragraph::Quote { .. }) => {
+        NodeRef::Para(Paragraph::Quote { .. } | Paragraph::Alert { .. }) => {
             cross_out_quote_run(doc, container_path, first, last, count, up)
         }
         _ => None,
@@ -2288,6 +2335,36 @@ fn merge_group_into(
     ))
 }
 
+/// An alert if there is a kind, or else a quote.
+fn quote_or_alert(alert: Option<AlertKind>, children: Vec<Paragraph>) -> Paragraph {
+    match alert {
+        Some(kind) => Paragraph::Alert { kind, children },
+        None => Paragraph::Quote { children },
+    }
+}
+
+/// Turn the quote or alert at `path` into an alert of this kind, or into a quote.
+/// Returns whether it is something else now.
+pub fn set_alert(doc: &mut Document, path: &TreePath, alert: Option<AlertKind>) -> bool {
+    let Some(NodeMut::Para(node @ (Paragraph::Quote { .. } | Paragraph::Alert { .. }))) =
+        node_at_mut(doc, path)
+    else {
+        return false;
+    };
+    if node.alert() == alert.as_ref() {
+        return false;
+    }
+    let children = std::mem::take(node.children_mut());
+    *node = quote_or_alert(alert, children);
+    true
+}
+
+/// What is left of a quote or alert that is split, if there is anything. Both parts of an
+/// alert are of the same kind.
+fn quote_part(alert: &Option<AlertKind>, children: Vec<Paragraph>) -> Option<Paragraph> {
+    (!children.is_empty()).then(|| quote_or_alert(alert.clone(), children))
+}
+
 /// Lift the quote-child run `[first, last]` out of the quote at `quote_path` into the quote's
 /// container (each child becomes a plain paragraph), splitting the quote around it. Returns the
 /// lifted run's new `(container, first, last)`.
@@ -2300,12 +2377,12 @@ fn cross_out_quote_run(
     up: bool,
 ) -> Option<(TreePath, usize, usize)> {
     let _ = up; // a quote run lifts out the same way in either direction
-    let children = match node_at_mut(doc, quote_path)? {
-        NodeMut::Para(Paragraph::Quote { children }) => {
-            if last >= children.len() {
+    let (alert, children) = match node_at_mut(doc, quote_path)? {
+        NodeMut::Para(node @ (Paragraph::Quote { .. } | Paragraph::Alert { .. })) => {
+            if last >= node.children().len() {
                 return None;
             }
-            std::mem::take(children)
+            (node.alert().cloned(), std::mem::take(node.children_mut()))
         }
         _ => return None,
     };
@@ -2314,14 +2391,10 @@ fn cross_out_quote_run(
     let run = before.split_off(first); // `before` keeps [0, first), `run` is [first, last]
 
     let mut replacement: Vec<Paragraph> = Vec::new();
-    if !before.is_empty() {
-        replacement.push(Paragraph::new_quote().with_children(before));
-    }
+    replacement.extend(quote_part(&alert, before));
     let run_start = replacement.len();
     replacement.extend(run);
-    if !after.is_empty() {
-        replacement.push(Paragraph::new_quote().with_children(after));
-    }
+    replacement.extend(quote_part(&alert, after));
     let base = container_splice(doc, quote_path, replacement)?;
     let container = parent_path(quote_path);
     Some((container, base + run_start, base + run_start + count - 1))
@@ -2366,10 +2439,12 @@ pub fn convert_container(
                 return None; // already the target kind
             }
             match node {
-                Paragraph::Quote { children } => std::mem::take(children)
-                    .into_iter()
-                    .map(|c| vec![c])
-                    .collect(),
+                Paragraph::Quote { children } | Paragraph::Alert { children, .. } => {
+                    std::mem::take(children)
+                        .into_iter()
+                        .map(|c| vec![c])
+                        .collect()
+                }
                 Paragraph::OrderedList { entries } | Paragraph::UnorderedList { entries } => {
                     std::mem::take(entries)
                 }
@@ -2404,7 +2479,9 @@ pub fn convert_container(
 /// (a list entry / checklist item). Preserves leaf order and count.
 pub fn dissolve_container(doc: &mut Document, container_path: &TreePath) -> Option<usize> {
     let paras: Vec<Paragraph> = match node_at_mut(doc, container_path)? {
-        NodeMut::Para(Paragraph::Quote { children }) => std::mem::take(children),
+        NodeMut::Para(Paragraph::Quote { children } | Paragraph::Alert { children, .. }) => {
+            std::mem::take(children)
+        }
         NodeMut::Para(
             Paragraph::OrderedList { entries } | Paragraph::UnorderedList { entries },
         ) => {
@@ -2443,12 +2520,12 @@ fn exit_quote_to_container(
     quote_path: &TreePath,
     c: usize,
 ) -> Option<TreePath> {
-    let children = match node_at_mut(doc, quote_path)? {
-        NodeMut::Para(Paragraph::Quote { children }) => {
-            if c >= children.len() {
+    let (alert, children) = match node_at_mut(doc, quote_path)? {
+        NodeMut::Para(node @ (Paragraph::Quote { .. } | Paragraph::Alert { .. })) => {
+            if c >= node.children().len() {
                 return None;
             }
-            std::mem::take(children)
+            (node.alert().cloned(), std::mem::take(node.children_mut()))
         }
         _ => return None,
     };
@@ -2457,14 +2534,10 @@ fn exit_quote_to_container(
     let moved = before.pop()?; // the child at index c, preserved verbatim
 
     let mut replacement: Vec<Paragraph> = Vec::new();
-    if !before.is_empty() {
-        replacement.push(Paragraph::new_quote().with_children(before));
-    }
+    replacement.extend(quote_part(&alert, before));
     let moved_start = replacement.len();
     replacement.push(moved);
-    if !after.is_empty() {
-        replacement.push(Paragraph::new_quote().with_children(after));
-    }
+    replacement.extend(quote_part(&alert, after));
 
     let base = container_splice(doc, quote_path, replacement)?;
     Some(container_child_path(quote_path, base + moved_start))
@@ -2491,12 +2564,12 @@ fn exit_quote_list_item(
         _ => return None,
     };
     let quote_path = parent_path(list_path);
-    let children = match node_at_mut(doc, &quote_path)? {
-        NodeMut::Para(Paragraph::Quote { children }) => {
-            if c >= children.len() {
+    let (alert, children) = match node_at_mut(doc, &quote_path)? {
+        NodeMut::Para(node @ (Paragraph::Quote { .. } | Paragraph::Alert { .. })) => {
+            if c >= node.children().len() {
                 return None;
             }
-            std::mem::take(children)
+            (node.alert().cloned(), std::mem::take(node.children_mut()))
         }
         _ => return None,
     };
@@ -2528,14 +2601,10 @@ fn exit_quote_list_item(
     after_half.extend(after_children);
 
     let mut replacement: Vec<Paragraph> = Vec::new();
-    if !before_half.is_empty() {
-        replacement.push(Paragraph::new_quote().with_children(before_half));
-    }
+    replacement.extend(quote_part(&alert, before_half));
     let moved_start = replacement.len();
     replacement.push(new_list(ordered, vec![moved]));
-    if !after_half.is_empty() {
-        replacement.push(Paragraph::new_quote().with_children(after_half));
-    }
+    replacement.extend(quote_part(&alert, after_half));
 
     let base = container_splice(doc, &quote_path, replacement)?;
     Some(
@@ -2553,7 +2622,7 @@ pub fn add_paragraphs_to_container(
     at_start: bool,
 ) {
     match container {
-        Paragraph::Quote { children } => {
+        Paragraph::Quote { children } | Paragraph::Alert { children, .. } => {
             if at_start {
                 children.splice(0..0, paras);
             } else {
@@ -2585,7 +2654,7 @@ pub fn add_paragraphs_to_container(
 /// Whether `p` is a container paragraph (quote, list, or checklist) that paragraphs can be
 /// nested into.
 fn is_container_para(p: &Paragraph) -> bool {
-    container_kind_of(p).is_some()
+    matches!(p, Paragraph::Alert { .. }) || container_kind_of(p).is_some()
 }
 
 /// Whether the sibling paragraphs `[s, e]` — in the container that holds `first_child_path`,
@@ -2679,7 +2748,9 @@ fn sibling_vec_mut<'a>(
         PathSegment::QuoteChild(c) => {
             let qp = parent_path(child_path);
             match node_at_mut(doc, &qp)? {
-                NodeMut::Para(Paragraph::Quote { children }) => Some((children, *c)),
+                NodeMut::Para(
+                    Paragraph::Quote { children } | Paragraph::Alert { children, .. },
+                ) => Some((children, *c)),
                 _ => None,
             }
         }
@@ -2695,7 +2766,9 @@ fn sibling_slice<'a>(doc: &'a Document, child_path: &TreePath) -> Option<(&'a [P
         PathSegment::QuoteChild(c) => {
             let qp = parent_path(child_path);
             match node_at(doc, &qp)? {
-                NodeRef::Para(Paragraph::Quote { children }) => Some((children, *c)),
+                NodeRef::Para(
+                    Paragraph::Quote { children } | Paragraph::Alert { children, .. },
+                ) => Some((children, *c)),
                 _ => None,
             }
         }
@@ -2923,7 +2996,12 @@ fn nest_first_item_into_preceding_quote(doc: &mut Document, path: &TreePath) -> 
     }
     let list_path = parent_path(path);
     let (vec, idx) = sibling_slice(doc, &list_path)?;
-    if idx == 0 || container_kind_of(vec.get(idx - 1)?)? != ContainerKind::Quote {
+    if idx == 0
+        || !matches!(
+            vec.get(idx - 1)?,
+            Paragraph::Quote { .. } | Paragraph::Alert { .. }
+        )
+    {
         return None;
     }
     // Detach the first entry, remembering the list's kind so the item stays the same kind.
@@ -2953,7 +3031,7 @@ fn nest_first_item_into_preceding_quote(doc: &mut Document, path: &TreePath) -> 
     let (cvec, cidx) = sibling_vec_mut(doc, &list_path)?;
     let prev = cidx - 1;
     let (qchild, entry_idx) = match &mut cvec[prev] {
-        Paragraph::Quote { children } => {
+        Paragraph::Quote { children } | Paragraph::Alert { children, .. } => {
             if matches!(children.last(), Some(p) if list_ordered(p).is_some()) {
                 let qi = children.len() - 1;
                 match &mut children[qi] {
@@ -3657,7 +3735,7 @@ mod tests {
     fn convert_bullet_list_to_quote_flattens_entries() {
         let mut doc = parse("- a\n- b");
         assert!(convert_container(&mut doc, &TreePath::root(0), ContainerKind::Quote).is_some());
-        if let Paragraph::Quote { children } = &doc.paragraphs[0] {
+        if let Paragraph::Quote { children, .. } = &doc.paragraphs[0] {
             assert_eq!(children.len(), 2);
         } else {
             panic!("expected a quote");

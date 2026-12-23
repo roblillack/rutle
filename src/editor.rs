@@ -10,6 +10,7 @@
 // links, moves, paste of multi-paragraph content) are stubbed and land in Phase 2/3 — see
 // the `// TODO(phase2)` markers.
 
+use super::footnotes;
 use super::inline_convert::{inline_to_spans, spans_to_inline};
 use super::reveal::{
     RevealStyle, clear_reveal_style, link_edge_at, next_tag_boundary, prev_tag_boundary,
@@ -25,12 +26,34 @@ use super::tree_walk::{self, LeafInfo};
 use std::time::{Duration, Instant};
 use tdoc::Document;
 use tdoc::inline::{InlineStyle, Span};
-use tdoc::paragraph::{ChecklistItem, Paragraph};
+use tdoc::paragraph::{AlertKind, ChecklistItem, Paragraph};
+
+/// Whether a raw unit begins at byte `offset`, so that the caret is on it. At the start of
+/// a link, `affinity` tells whether the caret is inside of the link.
+fn is_on_raw_unit(runs: &[InlineContent], offset: usize, affinity: Affinity) -> bool {
+    let mut pos = 0;
+    for item in runs {
+        let end = pos + item.text_len();
+        if (pos..end).contains(&offset) {
+            return match item {
+                InlineContent::Text(run) => run.raw.is_some(),
+                InlineContent::Link { content, .. } => {
+                    (offset > pos || affinity == Affinity::Right)
+                        && is_on_raw_unit(content, offset - pos, affinity)
+                }
+                InlineContent::HardBreak => false,
+            };
+        }
+        pos = end;
+    }
+    false
+}
 
 /// Inline-style labels active at byte `offset` within a leaf's flat runs, outermost
 /// first. At a run boundary `affinity` selects which side is read: `Left` inherits the
 /// run ending there (so a cursor resting at the end of a bold word still reads as bold —
-/// matching classic Pure), `Right` the run beginning there.
+/// matching classic Pure), `Right` the run beginning there. Raw units have a label of their
+/// own only where they begin, as text typed behind one never becomes a part of it.
 fn inline_labels_at(
     runs: &[InlineContent],
     offset: usize,
@@ -49,9 +72,12 @@ fn inline_labels_at(
             return match item {
                 InlineContent::Text(run) => {
                     let mut labels = style_labels(run.style);
-                    if let Some(span) = &run.raw {
+                    if let Some(span) = &run.raw
+                        && offset < pos + len
+                    {
                         labels.push(match span.style {
                             InlineStyle::Link => "Image",
+                            InlineStyle::Footnote => "Footnote",
                             _ => "Markup",
                         });
                     }
@@ -206,7 +232,9 @@ impl Editor {
     }
 
     /// Create an editor wrapping an existing tdoc document.
-    pub fn with_tdoc(tdoc: Document) -> Self {
+    pub fn with_tdoc(mut tdoc: Document) -> Self {
+        footnotes::gather(&mut tdoc.paragraphs);
+        tree_edit::fill_empty_alerts(&mut tdoc.paragraphs);
         let baseline = EditorSnapshot {
             tdoc: tdoc.clone(),
             cursor: DocumentPosition::start(),
@@ -232,7 +260,7 @@ impl Editor {
         editor
     }
 
-    /// The authoritative document tree.
+    /// The authoritative document tree. Its [`footnotes`] are at the end.
     pub fn document(&self) -> &Document {
         &self.tdoc
     }
@@ -247,6 +275,8 @@ impl Editor {
     /// clears undo/redo history, making the new document the undo baseline.
     pub fn set_document(&mut self, document: Document) {
         self.tdoc = document;
+        footnotes::gather(&mut self.tdoc.paragraphs);
+        tree_edit::fill_empty_alerts(&mut self.tdoc.paragraphs);
         self.cursor = DocumentPosition::start();
         self.selection = None;
         self.normalize_cursor();
@@ -256,6 +286,7 @@ impl Editor {
 
     /// Re-clamp the caret after the document was mutated through `document_mut`.
     pub fn after_external_change(&mut self) {
+        footnotes::gather(&mut self.tdoc.paragraphs);
         self.normalize_cursor();
         self.trigger_paragraph_change();
     }
@@ -310,11 +341,21 @@ impl Editor {
 
     /// Inline-style breadcrumb labels at the cursor — e.g. `["Bold"]`, `["Link"]`,
     /// or `["Link", "Bold"]` for a bold link — outermost first. Empty when the
-    /// cursor sits on unstyled text. Used by a status-bar breadcrumb; mirrors the
+    /// cursor sits on unstyled text. A raw unit has a label if the cursor is on it, but
+    /// not if it is right behind. Used by a status-bar breadcrumb; mirrors the
     /// inline portion of classic Pure's cursor breadcrumb.
     pub fn cursor_inline_labels(&self) -> Vec<&'static str> {
         let runs = tree_walk::leaf_inline(&self.tdoc, &self.cursor.path);
         let mut affinity = self.cursor_affinity;
+        // With reveal codes, the caret might be on a tag in front of the unit instead.
+        let is_on_tag =
+            self.reveal_codes && affinity == Affinity::Left && self.cursor_at_style_boundary();
+        // Without stops on both sides of its start, there is no way to step into a link.
+        let has_stops = self.reveal_codes || self.affinity_active();
+        let side = if has_stops { affinity } else { Affinity::Right };
+        if !is_on_tag && is_on_raw_unit(&runs, self.cursor.offset, side) {
+            return inline_labels_at(&runs, self.cursor.offset, Affinity::Right);
+        }
         // Text goes to the side of the link's tag the caret is on, see `insert_text`.
         if self.reveal_codes
             && let Some((is_start, _)) = link_edge_at(&runs, self.cursor.offset)
@@ -630,6 +671,15 @@ impl Editor {
         }
     }
 
+    /// Runs `edit` while there are no footnotes, for edits that depend on what comes after
+    /// a block.
+    fn without_footnotes<R>(&mut self, edit: impl FnOnce(&mut Self) -> R) -> R {
+        let mut footnotes = footnotes::split_off(&mut self.tdoc);
+        let result = edit(self);
+        self.tdoc.paragraphs.append(&mut footnotes);
+        result
+    }
+
     /// Edit the inline runs of the leaf at `path` in place. The closure receives the
     /// leaf's content as flat runs; the result is written back as spans. No-op (and the
     /// closure still runs on a throwaway copy) for tables / invalid paths.
@@ -739,6 +789,7 @@ impl Editor {
     }
 
     fn normalize_cursor(&mut self) {
+        footnotes::settle(&mut self.tdoc.paragraphs);
         self.cursor = tree_walk::clamp_position(&self.tdoc, &self.cursor);
         // Any cursor move other than reveal-tag stepping lands "before" the tags;
         // the two horizontal movers restore the stepped value after calling this.
@@ -1094,6 +1145,10 @@ impl Editor {
     /// continues below it; an empty paragraph is appended when the rule would
     /// otherwise be the document's last block.
     pub fn insert_horizontal_rule(&mut self) -> EditResult {
+        self.without_footnotes(Self::insert_rule)
+    }
+
+    fn insert_rule(&mut self) -> EditResult {
         if self.selection.is_some() {
             self.delete_selection()?;
         }
@@ -1812,6 +1867,8 @@ impl Editor {
     /// paragraphs here because faithfully regrouping them into standalone
     /// lists/quotes is a larger structural operation (this matches the gap with
     /// Pure's `selection_fragment`, which clones whole root paragraphs).
+    ///
+    /// The footnotes that the selection refers to are at the end.
     pub fn get_selection_document(&self) -> Option<Document> {
         let (a, b) = self.selection.clone()?;
         let (start, end) = if a <= b { (a, b) } else { (b, a) };
@@ -1861,7 +1918,20 @@ impl Editor {
         if paragraphs.is_empty() {
             None
         } else {
-            Some(Document::new().with_paragraphs(paragraphs))
+            let mut references = footnotes::references(&paragraphs);
+            let mut index = 0;
+            let mut document = Document::new().with_paragraphs(paragraphs);
+            while let Some(label) = references.get(index).cloned() {
+                if footnotes::content(&document, &label).is_none()
+                    && let Some(content) = footnotes::content(&self.tdoc, &label)
+                {
+                    let content = content.to_vec();
+                    footnotes::set_content(&mut document, &label, content.clone());
+                    references.extend(footnotes::references(&content));
+                }
+                index += 1;
+            }
+            Some(document)
         }
     }
 
@@ -2139,6 +2209,10 @@ impl Editor {
         {
             return self.toggle_quote_over_range(s, e);
         }
+        // An alert turns into a quote.
+        if self.cursor_alert().is_some() {
+            return self.set_alert(None);
+        }
         // In a quote already → toggle it off, at whatever depth the caret sits: a list or a
         // definition inside a quote is still inside it, and "Quote" there means "not quoted"
         // rather than "quoted twice". Otherwise convert the cursor's block to a quote
@@ -2152,7 +2226,30 @@ impl Editor {
         }
     }
 
-    /// The path of the innermost quote the cursor sits in, or `None` outside one. A quote holds
+    /// The kind of the alert the cursor is in. `None` if there is a quote inside it that the
+    /// cursor is in.
+    pub fn cursor_alert(&self) -> Option<&AlertKind> {
+        tree_edit::para_at(&self.tdoc, &self.cursor_quote_path()?)?.alert()
+    }
+
+    /// Change the kind of the alert the cursor is in, or turn it into a quote. A quote
+    /// becomes an alert, and everything else that is selected is put in one.
+    pub fn set_alert(&mut self, kind: Option<AlertKind>) -> EditResult {
+        if self.cursor_quote_path().is_none() {
+            if kind.is_none() {
+                return Ok(());
+            }
+            self.wrap_selection(tree_edit::ContainerKind::Quote)?;
+        }
+        if let Some(path) = self.cursor_quote_path()
+            && tree_edit::set_alert(&mut self.tdoc, &path, kind)
+        {
+            self.trigger_paragraph_change();
+        }
+        Ok(())
+    }
+
+    /// The path of the innermost quote or alert the cursor sits in, or `None` outside one. It holds
     /// paragraphs of any kind, so the caret can sit several levels below the quote it is in.
     fn cursor_quote_path(&self) -> Option<TreePath> {
         let segs = self.cursor.path.segments();
@@ -2175,7 +2272,7 @@ impl Editor {
             let lifted: Vec<Paragraph> = drained
                 .into_iter()
                 .flat_map(|p| match p {
-                    Paragraph::Quote { children } => children,
+                    Paragraph::Quote { children, .. } => children,
                     other => vec![other],
                 })
                 .collect();
@@ -2263,6 +2360,9 @@ impl Editor {
         {
             return self.toggle_definition_list();
         }
+        if let BlockType::Alert { kind } = block_type {
+            return self.set_alert(Some(kind));
+        }
         let path = self.cursor.path.clone();
         // Retyping a leaf of a definition list takes it out of the list first: a term's whole
         // item stops being one, a definition's content moves below the list. See
@@ -2294,6 +2394,7 @@ impl Editor {
                 self.apply_variant_over_selection(|s| code_block(language.as_deref(), s))
             }
             BlockType::BlockQuote => self.toggle_quote(),
+            BlockType::Alert { .. } => unreachable!("handled above"),
             BlockType::ListItem {
                 ordered, checkbox, ..
             } => self.toggle_list_kind(ordered, checkbox.is_some()),
@@ -2406,13 +2507,14 @@ impl Editor {
                     _ => Ok(()),
                 }
             }
+            BlockType::Alert { kind } => self.set_alert(Some(kind)),
             // Quote target. A quote is a single unit, so a collapsed quote is already
             // done. A list/checklist *item*, however, is one of several siblings — convert
             // only that item: lift it out of the list (splitting the list around it) and
             // wrap it in a quote, leaving its siblings as list items.
             BlockType::BlockQuote => {
                 if is_quote {
-                    Ok(())
+                    self.set_alert(None)
                 } else if self.delist_cursor_item() {
                     // The delisted paragraph becomes a quote in the item's slot (its
                     // siblings stay in the list; a nested item stays inside its parent).
@@ -3030,7 +3132,9 @@ impl Editor {
         };
         let (i, c) = (*i, *c);
         let offset = self.cursor.offset;
-        let Some(Paragraph::Quote { children }) = self.tdoc.paragraphs.get(i).cloned() else {
+        let Some(Paragraph::Quote { children } | Paragraph::Alert { children, .. }) =
+            self.tdoc.paragraphs.get(i).cloned()
+        else {
             return Ok(());
         };
         self.tdoc.paragraphs.remove(i);
@@ -3461,6 +3565,10 @@ impl Editor {
     /// spans several sibling blocks moves them together, keeping them selected. Returns whether
     /// the tree changed.
     fn move_current_block(&mut self, up: bool) -> Result<bool, EditError> {
+        self.without_footnotes(|editor| editor.move_block_or_selection(up))
+    }
+
+    fn move_block_or_selection(&mut self, up: bool) -> Result<bool, EditError> {
         if self.selection.is_some()
             && let Some(changed) = self.move_selected_blocks(up)
         {
@@ -3653,7 +3761,22 @@ impl Editor {
     /// Insert a document fragment (e.g. from the clipboard) at the cursor. Splits the
     /// current top-level paragraph and splices the fragment's paragraphs between the
     /// halves. TODO(phase3): splice within lists/quotes (currently only at top level).
+    /// Its footnotes become those of the document. See [`Self::adopt_footnotes`].
     pub fn insert_document(&mut self, document: &Document) -> EditResult {
+        let mut document = document.clone();
+        self.adopt_footnotes(&mut document);
+        self.without_footnotes(|editor| editor.insert_text_of(&document))
+    }
+
+    /// Move the footnotes of a fragment that is about to be inserted to the end of this
+    /// document. If there is another one with the same label, the one of the fragment gets
+    /// a new label.
+    pub fn adopt_footnotes(&mut self, fragment: &mut Document) {
+        footnotes::adopt(&mut self.tdoc, fragment);
+    }
+
+    /// Insert a document without any footnotes.
+    fn insert_text_of(&mut self, document: &Document) -> EditResult {
         if document.paragraphs.is_empty() {
             return Ok(());
         }
@@ -4569,7 +4692,7 @@ mod tests {
         editor.set_block_type(BlockType::BlockQuote).unwrap();
         // A plain quote, not a quoted heading.
         assert_eq!(md(&editor), "> Title");
-        if let Paragraph::Quote { children } = &editor.document().paragraphs[0] {
+        if let Paragraph::Quote { children, .. } = &editor.document().paragraphs[0] {
             assert!(matches!(children[0], Paragraph::Text { .. }));
         } else {
             panic!("expected a quote");
@@ -4682,7 +4805,7 @@ mod tests {
             .wrap_selection(tree_edit::ContainerKind::Quote)
             .unwrap();
         assert_eq!(md(&editor), "> ## Title");
-        if let Paragraph::Quote { children } = &editor.document().paragraphs[0] {
+        if let Paragraph::Quote { children, .. } = &editor.document().paragraphs[0] {
             assert!(matches!(children[0], Paragraph::Header2 { .. }));
         } else {
             panic!("expected a quote");
@@ -5500,7 +5623,7 @@ mod tests {
         assert!(matches!(paras[0], Paragraph::UnorderedList { .. }));
         assert!(matches!(paras[1], Paragraph::Quote { .. }));
         assert!(matches!(paras[2], Paragraph::UnorderedList { .. }));
-        if let Paragraph::Quote { children } = &paras[1] {
+        if let Paragraph::Quote { children, .. } = &paras[1] {
             assert!(matches!(children[0], Paragraph::Text { .. }));
         } else {
             panic!("expected the middle item to become a quote");
@@ -5954,7 +6077,7 @@ mod tests {
         editor.set_cursor(DocumentPosition::at(TreePath::root(1), 0));
         editor.indent().unwrap();
         assert_eq!(editor.document().paragraphs.len(), 1);
-        let Paragraph::Quote { children } = &editor.document().paragraphs[0] else {
+        let Paragraph::Quote { children, .. } = &editor.document().paragraphs[0] else {
             panic!("expected a quote");
         };
         assert_eq!(children.len(), 2, "paragraph became a quote child");
@@ -5981,7 +6104,7 @@ mod tests {
         assert!(editor.can_nest_selection_into_adjacent());
 
         editor.indent().unwrap();
-        let Paragraph::Quote { children } = &editor.document().paragraphs[0] else {
+        let Paragraph::Quote { children, .. } = &editor.document().paragraphs[0] else {
             panic!("outer quote should survive");
         };
         assert_eq!(
@@ -6028,7 +6151,7 @@ mod tests {
         assert!(editor.cursor_can_indent());
 
         editor.indent().unwrap();
-        let Paragraph::Quote { children } = &editor.document().paragraphs[0] else {
+        let Paragraph::Quote { children, .. } = &editor.document().paragraphs[0] else {
             panic!("outer quote should survive");
         };
         let Paragraph::UnorderedList { entries } = &children[1] else {
@@ -6079,7 +6202,7 @@ mod tests {
             1,
             "the emptied outer list was removed; only the quote remains"
         );
-        let Paragraph::Quote { children } = &editor.document().paragraphs[0] else {
+        let Paragraph::Quote { children, .. } = &editor.document().paragraphs[0] else {
             panic!("expected the quote to absorb the item");
         };
         assert_eq!(
@@ -6114,7 +6237,7 @@ mod tests {
             2,
             "quote + the leftover list"
         );
-        let Paragraph::Quote { children } = &editor.document().paragraphs[0] else {
+        let Paragraph::Quote { children, .. } = &editor.document().paragraphs[0] else {
             panic!("expected the quote");
         };
         assert_eq!(
@@ -6159,7 +6282,7 @@ mod tests {
             2,
             "the item left the quote as a sibling list"
         );
-        let Paragraph::Quote { children } = &editor.document().paragraphs[0] else {
+        let Paragraph::Quote { children, .. } = &editor.document().paragraphs[0] else {
             panic!("the quote keeps its own text");
         };
         assert_eq!(children.len(), 1, "only the quote's text remains inside it");
@@ -7710,7 +7833,7 @@ mod tests {
 
         // Enter #1: empty continuation paragraph → a new (empty) list item; item survives.
         editor.insert_newline().unwrap();
-        let Paragraph::Quote { children } = &editor.document().paragraphs[0] else {
+        let Paragraph::Quote { children, .. } = &editor.document().paragraphs[0] else {
             panic!("outer quote should survive");
         };
         assert_eq!(
@@ -7741,7 +7864,7 @@ mod tests {
 
         // Enter #2: the empty item exits the list, landing as a quote child after the list.
         editor.insert_newline().unwrap();
-        let Paragraph::Quote { children } = &editor.document().paragraphs[0] else {
+        let Paragraph::Quote { children, .. } = &editor.document().paragraphs[0] else {
             panic!("outer quote should survive");
         };
         assert_eq!(

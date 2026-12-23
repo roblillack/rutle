@@ -51,6 +51,9 @@ pub struct LeafInfo {
     pub kind: ParaKind,
     /// `Some` when this leaf is the first paragraph of a list/checklist entry.
     pub marker: Option<ListMarker>,
+    /// The markers of the list items that start with a quote or alert which starts with
+    /// this leaf, outermost first, and the `list_levels` of these items.
+    pub quote_markers: Vec<(usize, ListMarker)>,
     /// List/checklist indentation depth (0 = top-level item or not in a list).
     pub depth: usize,
     /// Number of enclosing lists/checklists (0 = not in any list). Unlike `depth`, this
@@ -64,6 +67,19 @@ pub struct LeafInfo {
     /// definition paragraphs are 1 — which is exactly the indentation step that sets a
     /// definition off from its term.
     pub definition_depth: usize,
+}
+
+impl LeafInfo {
+    /// The marker of the list item at this level, if this leaf is at its start.
+    pub fn marker_at(&self, list_levels: usize) -> Option<&ListMarker> {
+        if self.list_levels == list_levels && self.marker.is_some() {
+            return self.marker.as_ref();
+        }
+        let mut markers = self.quote_markers.iter();
+        markers
+            .find(|marker| marker.0 == list_levels)
+            .map(|marker| &marker.1)
+    }
 }
 
 /// Enumerate every leaf in document order.
@@ -113,7 +129,8 @@ fn walk_para(
         }),
         Paragraph::Table { .. } => leaf(ParaKind::Table),
         Paragraph::HorizontalRule => leaf(ParaKind::HorizontalRule),
-        Paragraph::Quote { children } => {
+        Paragraph::Quote { children } | Paragraph::Alert { children, .. } => {
+            let first = out.len();
             for (c, child) in children.iter().enumerate() {
                 walk_para(
                     child,
@@ -124,6 +141,9 @@ fn walk_para(
                     None,
                     out,
                 );
+            }
+            if let (Some(marker), Some(leaf)) = (marker, out.get_mut(first)) {
+                leaf.quote_markers.insert(0, (list_depth, marker));
             }
         }
         Paragraph::OrderedList { entries } => walk_list(
@@ -150,6 +170,8 @@ fn walk_para(
         Paragraph::DefinitionList { items } => {
             walk_definition_list(items, &path, list_depth, quote_depth, def_depth, out)
         }
+        // They are not shown. See `footnotes`.
+        Paragraph::Footnote { .. } => {}
     }
 }
 
@@ -277,6 +299,7 @@ fn push_leaf(
         path,
         kind,
         marker,
+        quote_markers: Vec::new(),
         depth: list_depth.saturating_sub(1),
         list_levels: list_depth,
         quote_depth,
@@ -307,9 +330,10 @@ fn resolve<'a>(doc: &'a Document, path: &TreePath) -> Option<LeafRef<'a>> {
     let mut cur = Cur::Para(doc.paragraphs.get(*i)?);
     for seg in segs {
         cur = match (cur, seg) {
-            (Cur::Para(Paragraph::Quote { children }), PathSegment::QuoteChild(c)) => {
-                Cur::Para(children.get(*c)?)
-            }
+            (
+                Cur::Para(Paragraph::Quote { children } | Paragraph::Alert { children, .. }),
+                PathSegment::QuoteChild(c),
+            ) => Cur::Para(children.get(*c)?),
             (
                 Cur::Para(
                     Paragraph::OrderedList { entries } | Paragraph::UnorderedList { entries },
@@ -370,9 +394,10 @@ pub fn leaf_spans_mut<'a>(doc: &'a mut Document, path: &TreePath) -> Option<&'a 
     let mut cur = Cur::Para(doc.paragraphs.get_mut(*i)?);
     for seg in segs {
         cur = match (cur, seg) {
-            (Cur::Para(Paragraph::Quote { children }), PathSegment::QuoteChild(c)) => {
-                Cur::Para(children.get_mut(*c)?)
-            }
+            (
+                Cur::Para(Paragraph::Quote { children } | Paragraph::Alert { children, .. }),
+                PathSegment::QuoteChild(c),
+            ) => Cur::Para(children.get_mut(*c)?),
             (
                 Cur::Para(
                     Paragraph::OrderedList { entries } | Paragraph::UnorderedList { entries },
@@ -595,9 +620,16 @@ fn analyze_path(doc: &Document, path: &TreePath) -> Option<(Vec<Frame>, BlockTyp
     let mut def_depth = 0usize;
     for seg in segs {
         cur = match (cur, seg) {
-            (Cur::Para(Paragraph::Quote { children }), PathSegment::QuoteChild(c)) => {
+            (
+                Cur::Para(paragraph @ (Paragraph::Quote { .. } | Paragraph::Alert { .. })),
+                PathSegment::QuoteChild(c),
+            ) => {
+                let children = paragraph.children();
                 frames.push(Frame {
-                    block: BlockType::BlockQuote,
+                    block: match paragraph.alert() {
+                        Some(kind) => BlockType::Alert { kind: kind.clone() },
+                        None => BlockType::BlockQuote,
+                    },
                     para_count: children.len(),
                     collapsible: true,
                 });
@@ -731,6 +763,9 @@ pub fn block_breadcrumb(doc: &Document, path: &TreePath) -> Vec<BlockType> {
 pub fn container_block_at(doc: &Document, path: &TreePath) -> Option<BlockType> {
     match resolve(doc, path)? {
         LeafRef::Para(Paragraph::Quote { .. }) => Some(BlockType::BlockQuote),
+        LeafRef::Para(Paragraph::Alert { kind, .. }) => {
+            Some(BlockType::Alert { kind: kind.clone() })
+        }
         LeafRef::Para(Paragraph::OrderedList { .. }) => Some(list_item_block(true, None)),
         LeafRef::Para(Paragraph::UnorderedList { .. }) => Some(list_item_block(false, None)),
         LeafRef::Para(Paragraph::Checklist { .. }) => Some(list_item_block(false, Some(false))),

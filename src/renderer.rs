@@ -6,8 +6,10 @@
 // and hit-testing. Completely decoupled from markdown syntax.
 
 use super::editor::*;
+use super::footnotes;
 use super::reveal::{RevealReconciler, RevealStyle, item_reveal_styles, reveal_styles};
 use super::structured_document::*;
+use super::tree_edit;
 use super::tree_path::{DocumentPosition, PathSegment, TreePath};
 use super::tree_walk::{self, LeafInfo};
 use crate::render_context::CaretLean;
@@ -16,9 +18,11 @@ use crate::render_context::FontType;
 use crate::render_context::RenderContext;
 use crate::render_context::{RevealTag, RevealTagKind};
 use crate::theme::{FontSettings, Theme};
+use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
+use tdoc::{AlertKind, Paragraph};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// A search match in the document
@@ -93,6 +97,63 @@ struct RuleLayout {
     y: i32,
     /// Height of that row; the rule is centered within it.
     height: i32,
+}
+
+/// An alert around a leaf.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AlertBar {
+    /// Which of the quotes around the leaf it is, starting with the outermost one.
+    level: usize,
+    /// The length of its path.
+    depth: usize,
+    color: u32,
+}
+
+/// How far a leaf and what is around it are indented, relative to the content.
+#[derive(Debug)]
+struct Indentation {
+    /// Where the innermost quote or alert around the leaf starts, without its lists.
+    start_x: i32,
+    /// Where the marker of the innermost list goes, if there is one inside that quote.
+    label_x: i32,
+    /// Where the text of the leaf starts.
+    interior_x: i32,
+    /// The bars of the quotes around it, outermost first.
+    bars: Vec<i32>,
+    /// Where the markers in [`LeafInfo::quote_markers`] go, and the bar next to each.
+    quote_markers: Vec<(i32, usize)>,
+}
+
+/// The marker of a list item that starts with a quote. It isn't a part of the first line
+/// of the quote, which can be below the title of an alert.
+#[derive(Clone, Debug, PartialEq)]
+struct QuoteMarker {
+    block_index: usize,
+    /// Which of the bars it is in front of, starting with the outermost one.
+    level: usize,
+    x: i32,
+    text: String,
+}
+
+/// The title above the first leaf of an alert. It is not part of the text, so the caret
+/// can't get there. Relative to the content.
+#[derive(Clone, Debug, PartialEq)]
+struct AlertTitle {
+    block_index: usize,
+    /// See [`AlertBar::level`].
+    level: usize,
+    x: i32,
+    y: i32,
+    text: String,
+}
+
+/// The footnotes below the text, relative to the content. As they are drawn by a renderer
+/// of their own, neither the caret nor the mouse can get there.
+struct FootnoteArea {
+    /// The line between the text and the footnotes.
+    separator_y: i32,
+    y: i32,
+    renderer: Box<Renderer>,
 }
 
 /// Finalize the current visual line: record its char range and wrap flag, then
@@ -202,6 +263,7 @@ fn run_from_style(
         char_range,
         table_cell: None,
         inline_index: Some(inline_index),
+        replaced: false,
         checklist: None,
         reveal_tag: None,
     }
@@ -631,6 +693,7 @@ fn layout_styled_text(
             char_range: (char_base, char_base + space_end),
             table_cell: None,
             inline_index: Some(inline_index),
+            replaced: false,
             checklist: None,
             reveal_tag: None,
         });
@@ -752,6 +815,7 @@ fn push_reveal_tag(
         char_range: (char_offset, char_offset),
         table_cell: None,
         inline_index: None,
+        replaced: false,
         checklist: None,
         reveal_tag: Some(match shape {
             Some(kind) => RevealTagRun::Shape { kind, baseline },
@@ -967,6 +1031,9 @@ struct VisualRun {
     table_cell: Option<(usize, usize)>,
     /// Inline content index (for link detection)
     inline_index: Option<usize>,
+    /// Whether the text is shown instead of the one in the block, which can have another
+    /// length. Offsets can only be mapped to the start or the end then.
+    replaced: bool,
     /// Checklist rendering info (if this run is a checklist marker)
     checklist: Option<ChecklistVisual>,
     /// Set for a reveal-codes tag run: a zero-document-width decoration the
@@ -982,6 +1049,26 @@ struct VisualRun {
     underline: bool,
     strikethrough: bool,
     // Highlight not necessary, as we'll have a non-None background_color for that
+}
+
+impl VisualRun {
+    /// The part of the text that shows the `range` of the block's text, relative to the
+    /// start of the run.
+    fn shown(&self, range: Range<usize>) -> Range<usize> {
+        let len = self.text.len();
+        if self.replaced {
+            return if range.is_empty() { 0..0 } else { 0..len };
+        }
+        range.start.min(len)..range.end.min(len)
+    }
+}
+
+const SUPERSCRIPTS: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
+
+fn superscript(number: usize) -> String {
+    let digits = number.to_string();
+    let digits = digits.bytes().map(|digit| digit - b'0');
+    digits.map(|digit| SUPERSCRIPTS[digit as usize]).collect()
 }
 
 #[derive(Clone, Copy)]
@@ -1026,8 +1113,18 @@ pub struct Renderer {
     // The x-position (relative to `self.x`) of each enclosing quote bar for every
     // leaf, outermost→innermost; empty for leaves outside a quote. Parallel to
     // `layout_leaves`. Precomputed at layout time because a bar's column depends on
-    // the leaf's interleaved list nesting (see `quote_bar_positions`).
+    // the leaf's interleaved list nesting (see `indentation`).
     layout_leaf_bars: Vec<Vec<i32>>,
+    // The alerts around each leaf, outer ones first. They have a bar in `layout_leaf_bars`.
+    layout_leaf_alerts: Vec<Vec<AlertBar>>,
+    alert_titles: Vec<AlertTitle>,
+    quote_markers: Vec<QuoteMarker>,
+    // The footnotes below the text, if they are shown.
+    footnotes: Option<FootnoteArea>,
+    // Their numbers there by key, which are what references to them look like.
+    footnote_numbers: HashMap<String, usize>,
+    // Whether this shows the footnotes of another renderer.
+    is_footnotes: bool,
     // The edit revision `layout_leaves`/`layout_blocks` were projected at. The
     // projection depends on the document alone, so a layout for another width
     // or theme reuses it as long as the document hasn't been handed out for
@@ -1093,6 +1190,12 @@ impl Renderer {
             measured_runs: Vec::new(),
             measurements_valid: false,
             layout_leaf_bars: Vec::new(),
+            layout_leaf_alerts: Vec::new(),
+            alert_titles: Vec::new(),
+            footnotes: None,
+            footnote_numbers: HashMap::new(),
+            is_footnotes: false,
+            quote_markers: Vec::new(),
             layout_valid: false,
             edit_revision: 0,
             scroll_offset: 0,
@@ -1196,9 +1299,13 @@ impl Renderer {
 
             let mut new_scroll = self.scroll_offset;
 
-            // If above viewport (with margin), scroll up
-            if cy < viewport_top + margin_top {
-                new_scroll = (cy - margin_top).max(0);
+            // If above viewport (with margin), scroll up. The caret can't get to the title
+            // of an alert, so that has to be visible as well.
+            let line = self.current_line_index_for_cursor();
+            let title = line.and_then(|line| self.top_of_titles(line, 0));
+            let top = title.map_or(cy, |title| title.min(cy));
+            if top < viewport_top + margin_top {
+                new_scroll = (top - margin_top).max(0);
             }
 
             // If below viewport (with margin), scroll down
@@ -1208,6 +1315,12 @@ impl Renderer {
 
             // Clamp to content height
             let max_scroll = (self.content_height() - self.h).max(0);
+
+            // There is no other way to get to the footnotes with the keyboard, so show as
+            // many as fit in half of the viewport below the last line.
+            if self.footnotes.is_some() && line.is_some_and(|l| l + 1 == self.layout_lines.len()) {
+                new_scroll = new_scroll.max(max_scroll.min(cy - self.h / 2));
+            }
             if new_scroll > max_scroll {
                 new_scroll = max_scroll;
             }
@@ -1218,6 +1331,10 @@ impl Renderer {
 
     /// Get content height
     pub fn content_height(&self) -> i32 {
+        if let Some(footnotes) = &self.footnotes {
+            let height = footnotes.renderer.content_height();
+            return footnotes.y + height + self.theme.padding_vertical;
+        }
         if let Some(last_line) = self.layout_lines.last() {
             last_line.y + last_line.height + self.theme.padding_vertical
         } else {
@@ -1290,6 +1407,8 @@ impl Renderer {
         self.layout_lines.clear();
         self.table_layouts.clear();
         self.rule_layouts.clear();
+        self.alert_titles.clear();
+        self.quote_markers.clear();
 
         let content_width =
             self.w - 2 * self.theme.padding_horizontal - self.theme.wrap_width_reduction;
@@ -1326,15 +1445,78 @@ impl Renderer {
             self.measurements_valid = true;
         }
 
+        // The renderer of the footnotes itself is given these.
+        if self.theme.footnote_color.is_some() {
+            let footnotes = footnotes::in_order(self.editor.document());
+            let labels = footnotes.into_iter().filter_map(Paragraph::footnote_label);
+            self.footnote_numbers.clear();
+            for (label, number) in labels.zip(1..) {
+                // References are to the first footnote with their label.
+                let numbers = &mut self.footnote_numbers;
+                numbers.entry(footnotes::key(label)).or_insert(number);
+            }
+        } else if !self.is_footnotes {
+            self.footnote_numbers.clear();
+        }
+
+        // Precompute the quote-bar columns for every leaf; `draw()` only reads them.
+        let mut leaf_bars = Vec::with_capacity(blocks.len());
+        for block_idx in 0..blocks.len() {
+            let indentation = self.indentation(&leaves, block_idx, ctx);
+            leaf_bars.push(indentation.bars);
+            let markers = leaves[block_idx].quote_markers.iter();
+            for ((_, marker), (x, level)) in markers.zip(indentation.quote_markers) {
+                self.quote_markers.push(QuoteMarker {
+                    block_index: block_idx,
+                    level,
+                    x,
+                    text: match marker.ordinal {
+                        Some(number) => format!("{number}. "),
+                        None => "• ".to_string(),
+                    },
+                });
+            }
+        }
+        let leaf_alerts: Vec<Vec<AlertBar>> =
+            leaves.iter().map(|info| self.alerts_around(info)).collect();
         let mut prev_bottom = 0;
         for block_idx in 0..blocks.len() {
+            let mut first_title = true;
+            for alert in &leaf_alerts[block_idx] {
+                let path = &leaves[block_idx].path.segments()[..alert.depth];
+                if block_idx > 0 && leaves[block_idx - 1].path.segments().starts_with(path) {
+                    continue;
+                }
+                // Titles are spaced like paragraphs.
+                if self.theme.classic_block_spacing && (block_idx > 0 || !first_title) {
+                    current_y += self.theme.line_height.max(prev_bottom);
+                }
+                (first_title, prev_bottom) = (false, 0);
+                let quote = tree_edit::para_at(self.editor.document(), &TreePath(path.to_vec()));
+                let kind = quote.and_then(Paragraph::alert);
+                self.alert_titles.push(AlertTitle {
+                    block_index: block_idx,
+                    level: alert.level,
+                    x: leaf_bars[block_idx][alert.level] - self.theme.quote_bar_offset
+                        + self.theme.quote_indent,
+                    y: current_y,
+                    text: kind.map_or_else(String::new, |kind| {
+                        kind.title_in(self.editor.document().metadata.as_ref())
+                    }),
+                });
+                current_y += self.theme.line_height;
+                if !self.theme.classic_block_spacing {
+                    current_y += self.theme.paragraph_spacing;
+                }
+            }
             if self.theme.classic_block_spacing {
                 // Classic Pure spacing: the gap before a block is the max of the
                 // base inter-block gap, the previous block's bottom margin and
                 // this block's top margin (margins collapse, they don't add).
                 let lh = self.theme.line_height;
                 let (top, bottom) = classic_margins(&blocks[block_idx].block_type);
-                let base_gap = if block_idx > 0 { lh } else { 0 };
+                let is_first = block_idx == 0 && first_title;
+                let base_gap = if is_first { 0 } else { lh };
                 current_y += base_gap.max(prev_bottom).max(top * lh);
                 prev_bottom = bottom * lh;
             }
@@ -1343,27 +1525,163 @@ impl Renderer {
                 &blocks,
                 &leaves,
                 block_idx,
-                leaves[block_idx].quote_depth,
-                leaves[block_idx].list_levels,
-                leaves[block_idx].definition_depth,
                 current_y,
                 content_width,
                 ctx,
             );
         }
 
-        // Precompute the quote-bar columns for every leaf now that markers (whose
-        // widths need `ctx`) are resolvable; `draw()` only reads them.
-        let mut leaf_bars = Vec::with_capacity(blocks.len());
-        for block_idx in 0..blocks.len() {
-            leaf_bars.push(self.quote_bar_positions(&leaves, block_idx, ctx));
-        }
-
         self.layout_leaves = leaves;
         self.layout_blocks = blocks;
         self.projected_revision = Some(self.edit_revision);
         self.layout_leaf_bars = leaf_bars;
+        self.layout_leaf_alerts = leaf_alerts;
+        self.layout_footnotes(current_y.max(self.bottom_of_text()), ctx);
         self.layout_valid = true;
+    }
+
+    /// Where the text ends, including what is drawn below its last line.
+    fn bottom_of_text(&self) -> i32 {
+        let last = self.layout_lines.last();
+        last.map_or(0, |line| self.bottom_of_block(line))
+    }
+
+    fn layout_footnotes(&mut self, bottom_of_text: i32, ctx: &mut dyn RenderContext) {
+        self.footnotes = None;
+        let Some(color) = self.theme.footnote_color else {
+            return;
+        };
+        let entries: Vec<Vec<Paragraph>> = footnotes::in_order(self.editor.document())
+            .into_iter()
+            .map(|footnote| match footnote.children() {
+                [] => vec![Paragraph::new_text()],
+                children => children.to_vec(),
+            })
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        let list = Paragraph::new_ordered_list().with_entries(entries);
+        let mut theme = self.theme.clone();
+        theme.footnote_color = None;
+        theme.padding_vertical = 0;
+        theme.plain_text.font_color = color;
+        theme.quote_text.font_color = color;
+        let mut renderer = Renderer::new(self.x, self.y, self.w, self.h);
+        renderer.set_theme(theme);
+        renderer.set_cursor_visible(false);
+        renderer.is_footnotes = true;
+        renderer.footnote_numbers = self.footnote_numbers.clone();
+        let editor = renderer.editor_mut();
+        editor.set_document(tdoc::Document::new().with_paragraphs(vec![list]));
+        renderer.layout(ctx);
+        let separator_y = bottom_of_text + self.theme.line_height;
+        self.footnotes = Some(FootnoteArea {
+            separator_y,
+            y: separator_y + self.theme.line_height,
+            renderer: Box::new(renderer),
+        });
+    }
+
+    fn draw_footnotes(&mut self, ctx: &mut dyn RenderContext) {
+        let Some(footnotes) = &mut self.footnotes else {
+            return;
+        };
+        let f = footnotes.renderer.theme.plain_text;
+        let line_height = self.theme.line_height;
+        let top = footnotes.separator_y - self.scroll_offset;
+        if top + line_height > 0 && top < self.h {
+            const LINE: &str = "──────────";
+            let x = self.x + self.theme.padding_horizontal;
+            ctx.set_color(f.font_color);
+            if self.theme.horizontal_rule_as_text {
+                ctx.set_font(f.font_type, FontStyle::Regular, f.font_size);
+                ctx.draw_text(LINE, x, self.y + top + f.font_size as i32);
+            } else {
+                let width = (self.w - 2 * self.theme.padding_horizontal).max(0) / 4;
+                let thickness = self.theme.horizontal_rule_thickness.max(1);
+                let y = self.y + top + (line_height - thickness).max(0) / 2;
+                ctx.draw_rect_filled(x, y, width, thickness);
+            }
+        }
+        let renderer = &mut footnotes.renderer;
+        renderer.resize(self.x, self.y, self.w, self.h);
+        renderer.scroll_offset = self.scroll_offset - footnotes.y;
+        renderer.draw_content(ctx);
+    }
+
+    /// The alerts around a leaf, outermost first. Empty if they look like quotes.
+    fn alerts_around(&self, info: &LeafInfo) -> Vec<AlertBar> {
+        let Some(colors) = self.theme.alert_colors else {
+            return Vec::new();
+        };
+        if info.quote_depth == 0 {
+            return Vec::new();
+        }
+        let segments = info.path.segments();
+        let quotes = (0..segments.len())
+            .filter(|&depth| matches!(segments[depth], PathSegment::QuoteChild(_)));
+        quotes
+            .enumerate()
+            .filter_map(|(level, depth)| {
+                let path = TreePath(segments[..depth].to_vec());
+                let quote = tree_edit::para_at(self.editor.document(), &path)?;
+                let color = match quote.alert()? {
+                    AlertKind::Note | AlertKind::Other(_) => colors[0],
+                    AlertKind::Tip => colors[1],
+                    AlertKind::Important => colors[2],
+                    AlertKind::Warning => colors[3],
+                    AlertKind::Caution => colors[4],
+                };
+                Some(AlertBar {
+                    level,
+                    depth,
+                    color,
+                })
+            })
+            .collect()
+    }
+
+    /// Where the titles above a visual line start, if it is the first one of an alert.
+    /// `level` skips the titles that are outside of the quote with this level.
+    fn top_of_titles(&self, line_index: usize, level: usize) -> Option<i32> {
+        let block_index = self.layout_lines[line_index].block_index;
+        if line_index > 0 && self.layout_lines[line_index - 1].block_index == block_index {
+            return None;
+        }
+        let mut titles = self.alert_titles.iter();
+        titles
+            .find(|title| title.block_index == block_index && title.level >= level)
+            .map(|title| title.y)
+    }
+
+    /// The alert whose bar a leaf has at `level`, and its path.
+    fn alert_at_level(&self, block_index: usize, level: usize) -> Option<(u32, &[PathSegment])> {
+        let mut alerts = self.layout_leaf_alerts.get(block_index)?.iter();
+        let alert = alerts.find(|alert| alert.level == level)?;
+        let path = self.layout_leaves[block_index].path.segments();
+        Some((alert.color, &path[..alert.depth]))
+    }
+
+    /// Where a block with this last line ends, including the lines that are drawn below.
+    fn bottom_of_block(&self, line: &LayoutLine) -> i32 {
+        let bottom = line.y + line.height;
+        match &self.layout_blocks[line.block_index].block_type {
+            BlockType::CodeBlock { .. } if self.theme.code_block_fence => {
+                bottom + self.theme.code_block_padding
+            }
+            BlockType::Heading { level: 2 | 3 } if self.theme.heading_underline => {
+                bottom + self.theme.line_height
+            }
+            BlockType::Table { .. } => {
+                let mut tables = self.table_layouts.iter();
+                tables
+                    .find(|table| table.block_index == line.block_index)
+                    .and_then(|table| table.row_y.last())
+                    .map_or(bottom, |border| border + 1)
+            }
+            _ => bottom,
+        }
     }
 
     /// The tree path of the leaf at frame index `idx` (empty path if out of range).
@@ -1401,6 +1719,11 @@ impl Renderer {
                 return offset;
             }
             if x >= run.x && x < run_end_x {
+                if run.replaced {
+                    let is_first_half = x - run.x < (run.width + 1) / 2;
+                    let (start, end) = run.char_range;
+                    return if is_first_half { start } else { end };
+                }
                 // Within this run: walk characters and measure
                 let (font, fstyle, size) = (run.font_type, run.font_style, run.font_size);
                 let mut last_offset = run.char_range.0;
@@ -1484,6 +1807,9 @@ impl Renderer {
             .rev()
             .find(|run| run.char_range.0 < run.char_range.1)
             .and_then(|run| {
+                if run.replaced {
+                    return Some(run.char_range.0);
+                }
                 let (last, _) = run.text.grapheme_indices(true).next_back()?;
                 Some(run.char_range.0 + last)
             })
@@ -1855,29 +2181,31 @@ impl Renderer {
         self.record_preferred_pos(new_pos);
     }
 
-    /// The largest displayed number in the ordered list the item at `idx` belongs to.
+    /// The largest displayed number in the ordered list that is `level` lists deep and has an
+    /// item starting at `idx`.
     /// Walks siblings at the same list level, skipping continuation paragraphs and nested
     /// content (which would otherwise break a naive contiguous-block run) and stopping at
     /// the list's boundary (a shallower level or a different list at the same level).
-    fn ordered_run_max_number(&self, leaves: &[tree_walk::LeafInfo], idx: usize) -> u64 {
-        let level = leaves[idx].list_levels;
+    fn ordered_run_max_number(
+        &self,
+        leaves: &[tree_walk::LeafInfo],
+        idx: usize,
+        level: usize,
+    ) -> u64 {
         let number = |marker: &tree_walk::ListMarker| marker.ordinal.unwrap_or(1);
-        let mut max_num = leaves[idx].marker.as_ref().map_or(1, number);
+        let mut max_num = leaves[idx].marker_at(level).map_or(1, number);
         let visit = |j: usize, max_num: &mut u64| -> bool {
             let lj = leaves[j].list_levels;
             if lj < level {
                 return false; // left this list level → stop
             }
-            if lj > level {
-                return true; // nested content → skip, keep scanning
-            }
-            match &leaves[j].marker {
+            match leaves[j].marker_at(level) {
                 Some(marker) if marker.ordered => {
                     *max_num = (*max_num).max(number(marker));
                     true
                 }
                 Some(_) => false, // a different list at this level → stop
-                None => true,     // same-level continuation → skip
+                None => true,     // continuation or nested content → skip
             }
         };
         for j in (idx + 1)..leaves.len() {
@@ -1893,16 +2221,17 @@ impl Renderer {
         max_num
     }
 
-    /// The marker "slot" width for the list item at `idx` (a bullet, the widest `N. ` in an
+    /// The marker "slot" width for the list item that starts at `idx`, `level` lists deep (a bullet, the widest `N. ` in an
     /// ordered list, or a checkbox), used to align both the marker and the item's content.
     fn list_marker_pad_width(
         &self,
         leaves: &[tree_walk::LeafInfo],
         idx: usize,
+        level: usize,
         ctx: &mut dyn RenderContext,
     ) -> i32 {
         let pf = self.theme.plain_text;
-        match &leaves[idx].marker {
+        match leaves[idx].marker_at(level) {
             Some(marker) if marker.checkbox.is_some() => {
                 if self.theme.checkbox_text {
                     ctx.text_width("[ ] ", pf.font_type, pf.font_style, pf.font_size) as i32
@@ -1920,7 +2249,7 @@ impl Renderer {
                 }
             }
             Some(marker) if marker.ordered => {
-                let max_num = self.ordered_run_max_number(leaves, idx);
+                let max_num = self.ordered_run_max_number(leaves, idx, level);
                 ctx.text_width(
                     &format!("{}. ", max_num),
                     pf.font_type,
@@ -1932,90 +2261,95 @@ impl Renderer {
         }
     }
 
-    /// The marker width of the list item that governs the content at `block_idx` (the item
+    /// The marker width of the list item, `level` lists deep, that governs the content at
+    /// `block_idx` (the item
     /// whose text this continuation paragraph / nested content should align under). Falls
     /// back to a bullet width if no governing item is found.
     fn governing_marker_pad_width(
         &self,
         leaves: &[tree_walk::LeafInfo],
         block_idx: usize,
+        level: usize,
         ctx: &mut dyn RenderContext,
     ) -> i32 {
-        let level = leaves[block_idx].list_levels;
         for j in (0..=block_idx).rev() {
-            let lj = leaves[j].list_levels;
-            if lj < level {
+            if leaves[j].list_levels < level {
                 break;
             }
-            if lj > level {
-                continue; // nested content → skip past it
-            }
-            if leaves[j].marker.is_some() {
-                return self.list_marker_pad_width(leaves, j, ctx);
+            if leaves[j].marker_at(level).is_some() {
+                return self.list_marker_pad_width(leaves, j, level, ctx);
             }
         }
         let pf = self.theme.plain_text;
         ctx.text_width("• ", pf.font_type, pf.font_style, pf.font_size) as i32
     }
 
-    /// The x-position (relative to `self.x`) of each quote bar enclosing the leaf at
-    /// `block_idx`, ordered outermost→innermost; empty when the leaf is not quoted.
+    /// Where the leaf at `block_idx`, the bars of the quotes around it, and the markers in
+    /// front of those go.
     ///
     /// The flat `quote_depth`/`list_levels` counts drop the *order* in which quotes and
-    /// lists nest, but the tree path preserves it. Walking the path, each quote bar is
-    /// placed at the left edge of the region it opens — so a quote nested inside a list
-    /// item's content (Quote > List > Quote) gets its bar shifted right to line up with
-    /// that content, instead of hugging the outer bar. The running offset mirrors the
-    /// content indent math in `layout_block` (quote levels add `quote_indent`; list
-    /// levels add the same `font + step*(n-1) + marker` used for `interior_x`), so the
-    /// innermost bar lands exactly one `quote_indent` left of the leaf's text.
-    fn quote_bar_positions(
+    /// lists nest, but the tree path preserves it. A quote inside of a list item is as far
+    /// to the right as the text of that item, whose indentation depends on the marker, and a
+    /// list inside of a quote starts anew.
+    ///
+    /// One base em plus a step per nesting level comes in front of each marker. The step is
+    /// at least `list_indent`, so a cell backend (font_size == 0) still indents nested
+    /// levels while the GUI keeps its one-em-per-level pixel metrics.
+    fn indentation(
         &self,
         leaves: &[tree_walk::LeafInfo],
         block_idx: usize,
         ctx: &mut dyn RenderContext,
-    ) -> Vec<i32> {
+    ) -> Indentation {
         let info = &leaves[block_idx];
-        if info.quote_depth == 0 {
-            return Vec::new();
-        }
-        let pf = self.theme.plain_text;
-        let font = pf.font_size as i32;
+        let font = self.theme.plain_text.font_size as i32;
         let step = font.max(self.theme.list_indent);
-        let marker_w = self.governing_marker_pad_width(leaves, block_idx, ctx);
-        // Indent contributed by `l` enclosing list levels, matching `interior_x`.
-        let list_part = |l: i32| {
-            if l <= 0 {
-                0
-            } else {
-                font + step * (l - 1) + marker_w
-            }
-        };
-
-        let mut quotes = 0i32;
-        let mut lists = 0i32;
-        let mut defs = 0i32;
+        let mut x = self.theme.padding_horizontal;
+        // How many lists there are around the current level, and since the last quote.
+        let (mut level, mut lists) = (0, 0);
         let mut bars = Vec::with_capacity(info.quote_depth);
+        let mut quote_markers = Vec::new();
         for seg in info.path.segments() {
             match seg {
                 PathSegment::QuoteChild(_) => {
-                    bars.push(
-                        self.theme.padding_horizontal
-                            + quotes * self.theme.quote_indent
-                            + list_part(lists)
-                            + defs * self.theme.definition_indent
-                            + self.theme.quote_bar_offset,
-                    );
-                    quotes += 1;
+                    if lists > 0 {
+                        x += font + step * (lists - 1);
+                        if info.quote_markers.iter().any(|marker| marker.0 == level) {
+                            quote_markers.push((x, bars.len()));
+                        }
+                        x += self.governing_marker_pad_width(leaves, block_idx, level, ctx);
+                        lists = 0;
+                    }
+                    bars.push(x + self.theme.quote_bar_offset);
+                    x += self.theme.quote_indent;
                 }
-                PathSegment::ListEntry { .. } | PathSegment::ChecklistItem(_) => lists += 1,
+                PathSegment::ListEntry { .. } | PathSegment::ChecklistItem(_) => {
+                    level += 1;
+                    lists += 1;
+                }
                 // A definition body indents its contents; a term does not (it heads
                 // the body rather than sitting inside it), matching `definition_depth`.
-                PathSegment::DefinitionPara { .. } => defs += 1,
+                PathSegment::DefinitionPara { .. } => x += self.theme.definition_indent,
                 PathSegment::Paragraph(_) | PathSegment::DefinitionTerm { .. } => {}
             }
         }
-        bars
+        let label_x = x + if lists > 0 {
+            font + step * (lists - 1)
+        } else {
+            0
+        };
+        let marker_width = if lists > 0 {
+            self.governing_marker_pad_width(leaves, block_idx, level, ctx)
+        } else {
+            0
+        };
+        Indentation {
+            start_x: x,
+            label_x,
+            interior_x: label_x + marker_width,
+            bars,
+            quote_markers,
+        }
     }
 
     /// Vertical gap to leave *below* the in-list block at `block_idx` (i.e. before
@@ -2048,8 +2382,7 @@ impl Renderer {
 
     /// Layout a single block. `blocks`/`leaves` are the full frame slices (for sibling
     /// scans such as ordered-list run detection); `block_idx` indexes them.
-    /// `quote_depth`/`list_levels`/`definition_depth` come from the leaf and drive
-    /// indentation independently of the (flat) block type.
+    /// See [`Self::indentation`] for where it goes.
     #[allow(clippy::too_many_arguments)]
     fn layout_block(
         &mut self,
@@ -2057,41 +2390,23 @@ impl Renderer {
         blocks: &[Block],
         leaves: &[tree_walk::LeafInfo],
         block_idx: usize,
-        quote_depth: usize,
-        list_levels: usize,
-        definition_depth: usize,
         y: i32,
         width: i32,
         ctx: &mut dyn RenderContext,
     ) -> i32 {
-        // Indentation is driven by the leaf's tree depths, not its (flat) block type: a
+        // Indentation is driven by the leaf's place in the tree, not its (flat) block type: a
         // continuation paragraph, code block, or list item nested inside a quote keeps both
         // its quote indent and its list indent even though its `BlockType` records only one.
-        // A definition body indents the same way, so a heading or nested list inside a
-        // `<dd>` sits under its term just as a plain paragraph does.
-        let quote_indent = quote_depth as i32 * self.theme.quote_indent;
-        let definition_indent = definition_depth as i32 * self.theme.definition_indent;
-        let start_x = self.theme.padding_horizontal + quote_indent + definition_indent;
+        let list_levels = leaves[block_idx].list_levels;
+        let Indentation {
+            start_x,
+            label_x,
+            interior_x,
+            ..
+        } = self.indentation(leaves, block_idx, ctx);
         let full_width = width;
-        let width = width - quote_indent - definition_indent;
+        let width = width - (start_x - self.theme.padding_horizontal);
         let default_line_height = self.theme.line_height;
-
-        // Content that lives inside a list but is not itself a marker line (continuation
-        // paragraphs, code blocks, nested quote text) aligns with the list item's content.
-        let interior_x = if list_levels > 0 {
-            let pf = self.theme.plain_text;
-            // Align continuation content (paragraphs, code, nested quotes) with its list
-            // item's text — i.e. past the item's *actual* marker (a wide `10. ` number, a
-            // bullet, a checkbox), not a hardcoded bullet width. One base em plus a
-            // per-nesting-level step; the step is at least `list_indent`, so a cell backend
-            // (font_size == 0) still indents nested levels while the GUI keeps its
-            // one-em-per-level pixel metrics.
-            let step = (pf.font_size as i32).max(self.theme.list_indent);
-            let marker_w = self.governing_marker_pad_width(leaves, block_idx, ctx);
-            start_x + pf.font_size as i32 + step * (list_levels as i32 - 1) + marker_w
-        } else {
-            start_x
-        };
         let interior_width = width - (interior_x - start_x);
 
         match &block.block_type {
@@ -2196,6 +2511,7 @@ impl Renderer {
                         char_range: (char_start, char_end),
                         table_cell: None,
                         inline_index: None,
+                        replaced: false,
                         checklist: None,
                         reveal_tag: None,
                     }];
@@ -2238,7 +2554,7 @@ impl Renderer {
                     current_y + self.theme.code_block_padding * 2
                 }
             }
-            BlockType::BlockQuote => {
+            BlockType::BlockQuote | BlockType::Alert { .. } => {
                 // The quote indent is already folded into `start_x`/`interior_x`; the
                 // vertical bar(s) are drawn per line in draw() from the leaf's quote depth.
                 // A quote wraps paragraph-like content: it keeps the paragraph's
@@ -2260,15 +2576,9 @@ impl Renderer {
                 ordered,
                 number,
                 checkbox,
-                depth,
+                ..
             } => {
                 let plain_font = self.theme.plain_text;
-
-                // Base indent (one em) before the label, plus a per-nesting-level step.
-                // The step is at least `list_indent`, so a cell backend (font_size == 0)
-                // still indents nested items; depth 0 keeps the original flat-list metrics.
-                let step = (plain_font.font_size as i32).max(self.theme.list_indent);
-                let label_left_pad = plain_font.font_size as i32 + step * (*depth as i32);
 
                 let mut checklist_visual: Option<ChecklistVisual> = None;
 
@@ -2285,7 +2595,7 @@ impl Renderer {
                             plain_font.font_style,
                             plain_font.font_size,
                         ) as i32;
-                        let content_start_x = start_x + label_left_pad + w;
+                        let content_start_x = label_x + w;
                         (marker.to_string(), w, content_start_x)
                     } else {
                         let mut marker_box_size = (plain_font.font_size as i32).saturating_sub(4);
@@ -2307,7 +2617,7 @@ impl Renderer {
                         }
 
                         let label_pad_width = marker_box_size + space_width;
-                        let content_start_x = start_x + label_left_pad + label_pad_width;
+                        let content_start_x = label_x + label_pad_width;
 
                         checklist_visual = Some(ChecklistVisual {
                             checked: *checked,
@@ -2320,7 +2630,7 @@ impl Renderer {
                     // Pad all items to the width of the list's largest number so their text
                     // aligns; the run spans the whole list, skipping continuation paragraphs
                     // and nested content that would otherwise split a naive block run.
-                    let max_num = self.ordered_run_max_number(leaves, block_idx);
+                    let max_num = self.ordered_run_max_number(leaves, block_idx, list_levels);
                     let label_pad_width = ctx.text_width(
                         &format!("{}. ", max_num),
                         plain_font.font_type,
@@ -2328,7 +2638,7 @@ impl Renderer {
                         plain_font.font_size,
                     ) as i32;
                     let label_text = format!("{}. ", number.unwrap_or(1));
-                    let content_start_x = start_x + label_left_pad + label_pad_width;
+                    let content_start_x = label_x + label_pad_width;
 
                     (label_text, label_pad_width, content_start_x)
                 } else {
@@ -2340,7 +2650,7 @@ impl Renderer {
                         plain_font.font_style,
                         plain_font.font_size,
                     ) as i32;
-                    let content_start_x = start_x + label_left_pad + bullet_width;
+                    let content_start_x = label_x + bullet_width;
                     (bullet_text, bullet_width, content_start_x)
                 };
 
@@ -2349,7 +2659,6 @@ impl Renderer {
                 // no-op for the GUI (defaults to plain text) but tinted gray by a
                 // cell backend to match classic Pure's faint markers.
                 let plain = self.theme.plain_text;
-                let label_x = start_x + label_left_pad;
                 let marker_run =
                     |text: String, x: i32, width: i32, color: u32, style: FontStyle| VisualRun {
                         text: text.into(),
@@ -2366,6 +2675,7 @@ impl Renderer {
                         char_range: (0, 0),
                         table_cell: None,
                         inline_index: None,
+                        replaced: false,
                         checklist: None,
                         reveal_tag: None,
                     };
@@ -2509,9 +2819,6 @@ impl Renderer {
                         blocks,
                         leaves,
                         block_idx,
-                        quote_depth,
-                        list_levels,
-                        definition_depth,
                         y,
                         full_width,
                         ctx,
@@ -2615,7 +2922,7 @@ impl Renderer {
                 } else {
                     plain.font_style
                 };
-                let text = cell.to_plain_text().replace('\n', " ");
+                let text = self.shown_cell_text(&cell.content).replace('\n', " ");
                 let w = ctx.text_width(&text, plain.font_type, style, plain.font_size) as i32;
                 natural[col] = natural[col].max(w);
             }
@@ -2890,6 +3197,95 @@ impl Renderer {
         }
     }
 
+    /// The number of the footnote that `run` refers to, if it is shown below the text.
+    fn footnote_number(&self, run: &TextRun) -> Option<usize> {
+        let span = run.raw.as_ref()?;
+        let label = footnotes::reference(span)?;
+        self.footnote_numbers.get(&footnotes::key(label)).copied()
+    }
+
+    /// Place the number of a footnote, right behind the word in front of it.
+    #[allow(clippy::too_many_arguments)]
+    fn push_footnote_number(
+        &self,
+        ctx: &mut dyn RenderContext,
+        lines: &mut Vec<Vec<VisualRun>>,
+        line_ranges: &mut Vec<(usize, usize)>,
+        line_wraps: &mut Vec<bool>,
+        current_line: &mut Vec<VisualRun>,
+        current_x: &mut i32,
+        current_y: &mut i32,
+        start_x: i32,
+        width: i32,
+        line_height: i32,
+        number: usize,
+        char_range: (usize, usize),
+        inline_index: usize,
+        block_idx: usize,
+        style: ResolvedRunStyle,
+    ) {
+        let mut text = superscript(number);
+        // Two superscript numbers in a row would look like a single one.
+        let mut previous = current_line.iter().rev().filter(|run| !run.text.is_empty());
+        if previous
+            .next()
+            .is_some_and(|run| run.text.ends_with(SUPERSCRIPTS))
+        {
+            text.insert(0, ',');
+        }
+        let (font, fstyle, size) = (style.font_type, style.font_style, style.font_size);
+        let text_width = ctx.text_width(&text, font, fstyle, size) as i32;
+        wrap_to_fit(
+            lines,
+            line_ranges,
+            line_wraps,
+            current_line,
+            current_x,
+            current_y,
+            start_x,
+            width,
+            line_height,
+            char_range.0,
+            text_width,
+        );
+        let text = text.into();
+        let mut run = run_from_style(
+            text,
+            *current_x,
+            text_width,
+            char_range,
+            inline_index,
+            block_idx,
+            style,
+        );
+        run.replaced = true;
+        current_line.push(run);
+        *current_x += text_width;
+    }
+
+    /// The text of a table cell the way it is shown.
+    fn shown_cell_text(&self, content: &[InlineContent]) -> String {
+        let mut text = String::new();
+        for item in content {
+            match item {
+                InlineContent::Text(run) => match self.footnote_number(run) {
+                    Some(number) => {
+                        if text.ends_with(SUPERSCRIPTS) {
+                            text.push(',');
+                        }
+                        text.push_str(&superscript(number));
+                    }
+                    None => text.push_str(&run.text),
+                },
+                InlineContent::Link { content, .. } if self.theme.link_uses_content_style => {
+                    text.push_str(&self.shown_cell_text(content));
+                }
+                _ => text.push_str(&item.to_plain_text()),
+            }
+        }
+        text
+    }
+
     /// The color of the raw unit that stands for the given span.
     fn raw_unit_color(&self, span: &tdoc::Span) -> u32 {
         match span.style {
@@ -2964,7 +3360,7 @@ impl Renderer {
                 5 => self.theme.header_level_5,
                 _ => self.theme.header_level_6,
             },
-            BlockType::BlockQuote => self.theme.quote_text,
+            BlockType::BlockQuote | BlockType::Alert { .. } => self.theme.quote_text,
             BlockType::CodeBlock { .. } => self.theme.code_text,
             BlockType::DefinitionTerm { .. } => self.theme.definition_term,
             _ => self.theme.plain_text,
@@ -3013,6 +3409,27 @@ impl Renderer {
                     if let Some(span) = &run.raw {
                         style.font_color = self.raw_unit_color(span);
                         texts = run.text.split('\n').collect();
+                    }
+                    if let Some(number) = self.footnote_number(run) {
+                        self.push_footnote_number(
+                            ctx,
+                            &mut lines,
+                            &mut line_ranges,
+                            &mut line_wraps,
+                            &mut current_line,
+                            &mut current_x,
+                            &mut current_y,
+                            start_x,
+                            width,
+                            line_height,
+                            number,
+                            (char_offset, char_offset + run.text.len()),
+                            inline_idx,
+                            block_idx,
+                            style,
+                        );
+                        char_offset += run.text.len();
+                        continue;
                     }
                     let mut line_offset = char_offset;
                     for (line_idx, text) in texts.into_iter().enumerate() {
@@ -3112,6 +3529,29 @@ impl Renderer {
                                     &closes,
                                     &opens,
                                 );
+                            }
+                            if let InlineContent::Text(run) = inner
+                                && let Some(number) = self.footnote_number(run)
+                            {
+                                self.push_footnote_number(
+                                    ctx,
+                                    &mut lines,
+                                    &mut line_ranges,
+                                    &mut line_wraps,
+                                    &mut current_line,
+                                    &mut current_x,
+                                    &mut current_y,
+                                    start_x,
+                                    width,
+                                    line_height,
+                                    number,
+                                    (char_offset, char_offset + inner_text.len()),
+                                    inline_idx,
+                                    block_idx,
+                                    style,
+                                );
+                                char_offset += inner_text.len();
+                                continue;
                             }
                             let measured = cache.measured(
                                 ctx,
@@ -3363,18 +3803,25 @@ impl Renderer {
         }
         let viewport_top = self.scroll_offset;
         let viewport_bottom = self.scroll_offset + self.h;
-        let content_left = self.theme.padding_horizontal;
-        let content_right = self.w - self.theme.padding_horizontal;
         let f = self.theme.code_text;
         // Fence width is measured in cells via the code font's space width.
         let cell = (ctx.text_width("-", f.font_type, f.font_style, f.font_size) as i32).max(1);
-        let count = ((content_right - content_left) / cell).max(1) as usize;
-        let rule: String = "-".repeat(count);
 
         let mut block = usize::MAX;
         let mut first_y = 0;
         let mut last_y = 0;
         let flush = |display: &Self, block: usize, ctx: &mut dyn RenderContext, ys: [i32; 2]| {
+            let mut content_left = display.theme.padding_horizontal;
+            let content_right = display.w - display.theme.padding_horizontal;
+            // In an alert, stay on the right of its bar.
+            if !display.layout_leaf_alerts[block].is_empty() {
+                let mut lines = display.layout_lines.iter();
+                if let Some(line) = lines.find(|line| line.block_index == block) {
+                    content_left = line.base_x - display.theme.code_block_indent;
+                }
+            }
+            let count = ((content_right - content_left) / cell).max(1) as usize;
+            let rule: String = "-".repeat(count);
             let language = match &display.layout_blocks[block].block_type {
                 BlockType::CodeBlock { language } => language.as_deref(),
                 _ => None,
@@ -3530,6 +3977,41 @@ impl Renderer {
         }
     }
 
+    /// Draw the markers of list items that start with a quote or alert.
+    fn draw_quote_markers(&self, ctx: &mut dyn RenderContext) {
+        let f = self.theme.plain_text;
+        for marker in &self.quote_markers {
+            let mut lines = self.layout_lines.iter();
+            let line = lines.position(|line| line.block_index == marker.block_index);
+            let Some(line) = line else {
+                continue;
+            };
+            let top = self.top_of_titles(line, marker.level);
+            let y = top.unwrap_or(self.layout_lines[line].y) - self.scroll_offset;
+            if y + self.theme.line_height < 0 || y > self.h {
+                continue;
+            }
+            ctx.set_font(f.font_type, f.font_style, f.font_size);
+            ctx.set_color(self.theme.structural_color);
+            let baseline = self.y + y + f.font_size as i32;
+            ctx.draw_text(&marker.text, self.x + marker.x, baseline);
+        }
+    }
+
+    fn draw_alert_titles(&self, ctx: &mut dyn RenderContext) {
+        let f = self.theme.plain_text;
+        for title in &self.alert_titles {
+            let y = title.y - self.scroll_offset;
+            if y + self.theme.line_height < 0 || y > self.h {
+                continue;
+            }
+            ctx.set_font(f.font_type, FontStyle::Bold, f.font_size);
+            ctx.set_color(f.font_color);
+            let baseline = self.y + y + f.font_size as i32;
+            ctx.draw_text(&title.text, self.x + title.x, baseline);
+        }
+    }
+
     /// Draw the vertical quote bars for every visible line.
     ///
     /// A bar is drawn from a line's top down to the *next* line's top whenever that
@@ -3545,7 +4027,6 @@ impl Renderer {
         viewport_top: i32,
         viewport_bottom: i32,
     ) {
-        ctx.set_color(self.theme.quote_bar_color);
         let lh = self.theme.line_height.max(1);
         for (i, line) in self.layout_lines.iter().enumerate() {
             let bars = match self.layout_leaf_bars.get(line.block_index) {
@@ -3555,23 +4036,36 @@ impl Renderer {
             let next = self.layout_lines.get(i + 1);
             let next_bars = next.and_then(|nl| self.layout_leaf_bars.get(nl.block_index));
             for (level, &bx) in bars.iter().enumerate() {
+                let alert = self.alert_at_level(line.block_index, level);
                 // Bridge the gap to the next line only when it shares this exact bar.
                 let bottom_content = match (next, next_bars) {
-                    (Some(nl), Some(nb)) if nb.get(level) == Some(&bx) => nl.y,
+                    (Some(nl), Some(nb))
+                        if nb.get(level) == Some(&bx)
+                            && self.alert_at_level(nl.block_index, level) == alert =>
+                    {
+                        nl.y
+                    }
+                    _ if alert.is_some() => self.bottom_of_block(line),
                     _ => line.y + line.height,
                 };
-                if bottom_content < viewport_top || line.y > viewport_bottom {
+                let top_content = self.top_of_titles(i, level).unwrap_or(line.y);
+                if bottom_content < viewport_top || top_content > viewport_bottom {
                     continue;
                 }
                 let x = self.x + bx;
-                let top_y = self.y + line.y - self.scroll_offset;
+                let top_y = self.y + top_content - self.scroll_offset;
                 let bottom_y = self.y + bottom_content - self.scroll_offset;
+                ctx.set_color(alert.map_or(self.theme.quote_bar_color, |(color, _)| color));
                 if self.theme.quote_bar_as_text {
+                    let bar = if alert.is_some() { "▌" } else { "|" };
                     let mut ry = top_y;
                     while ry < bottom_y {
-                        ctx.draw_text("|", x, ry);
+                        ctx.draw_text(bar, x, ry);
                         ry += lh;
                     }
+                } else if alert.is_some() {
+                    let width = self.theme.quote_bar_width as i32;
+                    ctx.draw_rect_filled(x, top_y, width, bottom_y - top_y);
                 } else {
                     ctx.draw_line(x, top_y, x, bottom_y);
                 }
@@ -3589,7 +4083,12 @@ impl Renderer {
 
         // Set up clipping
         ctx.push_clip(self.x, self.y, self.w, self.h);
+        self.draw_content(ctx);
+        self.draw_footnotes(ctx);
+        ctx.pop_clip();
+    }
 
+    fn draw_content(&mut self, ctx: &mut dyn RenderContext) {
         // Draw visible lines
         let viewport_top = self.scroll_offset;
         let viewport_bottom = self.scroll_offset + self.h;
@@ -3609,6 +4108,8 @@ impl Renderer {
         // Vertical quote bars run behind the text so a quote's paragraphs, list
         // items and nested content read as one continuous rule.
         self.draw_quote_bars(ctx, viewport_top, viewport_bottom);
+        self.draw_alert_titles(ctx);
+        self.draw_quote_markers(ctx);
 
         for line in &self.layout_lines {
             if line.y + line.height < viewport_top || line.y > viewport_bottom {
@@ -3735,18 +4236,9 @@ impl Renderer {
                     && sel_end > sel_start
                 {
                     // Measure the text before and within selection
-                    let text_before = if sel_start < run.text.len() {
-                        &run.text[..sel_start]
-                    } else {
-                        &run.text
-                    };
-                    let text_selected = if sel_end <= run.text.len() {
-                        &run.text[sel_start..sel_end]
-                    } else if sel_start < run.text.len() {
-                        &run.text[sel_start..]
-                    } else {
-                        ""
-                    };
+                    let selected = run.shown(sel_start..sel_end);
+                    let text_before = &run.text[..selected.start];
+                    let text_selected = &run.text[selected];
 
                     let before_width =
                         ctx.text_width(text_before, run.font_type, run.font_style, run.font_size)
@@ -3822,8 +4314,6 @@ impl Renderer {
                 ctx.draw_caret(screen_x, screen_y, ch, lean);
             }
         }
-
-        ctx.pop_clip();
     }
 
     /// The cursor's on-screen position in widget coordinates, scroll-adjusted:
@@ -3977,11 +4467,7 @@ impl Renderer {
                     let (font, fstyle, size) = (run.font_type, run.font_style, run.font_size);
 
                     // Measure the text up to the cursor position
-                    let text_before_cursor = if offset_in_run < run.text.len() {
-                        &run.text[..offset_in_run]
-                    } else {
-                        &run.text
-                    };
+                    let text_before_cursor = &run.text[run.shown(0..offset_in_run)];
 
                     let width_before =
                         ctx.text_width(text_before_cursor, font, fstyle, size) as i32;
@@ -4118,6 +4604,17 @@ impl Renderer {
             if adjusted_y >= line.y && adjusted_y < line.y + line.height {
                 let offset = offset_in_line(line, x);
                 return self.pos_at_index(line.block_index, offset);
+            }
+        }
+
+        // The title of an alert is not text, so take the start of the alert.
+        for title in &self.alert_titles {
+            let mut lines = self.layout_lines.iter();
+            if adjusted_y >= title.y
+                && let Some(line) = lines.find(|line| line.block_index == title.block_index)
+                && adjusted_y < line.y
+            {
+                return self.pos_at_index(line.block_index, line.char_start);
             }
         }
 
@@ -4454,9 +4951,11 @@ impl Renderer {
                 if start >= end {
                     return None;
                 }
-                let range = start - run_start..end - run_start;
+                let range = run.shown(start - run_start..end - run_start);
                 // Outdated matches might be anywhere.
-                run.text.get(range.clone())?;
+                run.text
+                    .get(range.clone())
+                    .filter(|text| !text.is_empty())?;
                 Some((range, self.search_current_index == Some(idx)))
             })
             .collect();
@@ -4491,6 +4990,8 @@ mod tests {
                 .with_language(language.as_deref())
                 .with_content(spans),
             BlockType::BlockQuote => Paragraph::new_quote()
+                .with_children(vec![Paragraph::new_text().with_content(spans)]),
+            BlockType::Alert { kind } => Paragraph::new_alert(kind.clone())
                 .with_children(vec![Paragraph::new_text().with_content(spans)]),
             BlockType::ListItem {
                 ordered, checkbox, ..
@@ -5023,6 +5524,224 @@ The end.
                 "leaf {:?} lost its quote depth",
                 info.path
             );
+        }
+    }
+
+    fn alerts(md: &str, theme: Theme, height: i32) -> Renderer {
+        let document = tdoc::markdown::parse(std::io::Cursor::new(md)).unwrap();
+        let mut display = Renderer::new(0, 0, 600, height);
+        display.set_theme(Theme {
+            alert_colors: Some([1, 2, 3, 4, 5]),
+            ..theme
+        });
+        display.editor_mut().set_document(document);
+        display.layout(&mut TestRenderContext::new_with_focus());
+        display
+    }
+
+    #[test]
+    fn alerts_have_a_title_and_a_colored_bar() {
+        let md = "> [!TIP]\n> Text\n>\n> > Inner\n\n> [!other]\n> Second\n\n> Quote\n";
+        let display = alerts(md, Theme::default(), 400);
+        let index_of = |text: &str| {
+            let mut lines = display.layout_lines.iter();
+            lines
+                .position(|line| line.runs.iter().any(|run| &*run.text == text))
+                .unwrap_or_else(|| panic!("no {text:?}"))
+        };
+        let line_of = |text: &str| &display.layout_lines[index_of(text)];
+        let [tip, other] = &display.alert_titles[..] else {
+            panic!("{:?}", display.alert_titles);
+        };
+        assert_eq!((&*tip.text, &*other.text), ("Tip", "Other"));
+        assert!(tip.y < line_of("Text").y);
+        assert!(line_of("Inner").y < other.y && other.y < line_of("Second").y);
+        assert_eq!(tip.x, line_of("Text").base_x);
+
+        let colors = |text: &str| {
+            let block = line_of(text).block_index;
+            let bars = 0..display.layout_leaf_bars[block].len();
+            bars.map(|level| Some(display.alert_at_level(block, level)?.0))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(colors("Text"), [Some(2)]);
+        assert_eq!(colors("Inner"), [Some(2), None]);
+        assert_eq!(colors("Second"), [Some(1)]);
+        assert_eq!(colors("Quote"), [None]);
+        assert_eq!(display.top_of_titles(index_of("Second"), 0), Some(other.y));
+        assert_eq!(display.top_of_titles(index_of("Quote"), 0), None);
+    }
+
+    #[test]
+    fn list_items_that_start_with_a_quote_have_a_marker() {
+        let md = "9. a\n10. > [!TIP]\n    > b\n    >\n    > - > c\n    >\n    > d\n\n    e\n";
+        let display = alerts(md, Theme::default(), 400);
+        let line_of = |text: &str| {
+            let is_text = |run: &VisualRun| &*run.text == text;
+            let mut lines = display.layout_lines.iter();
+            lines.find(|line| line.runs.iter().any(is_text)).unwrap()
+        };
+        let [number, bullet] = &display.quote_markers[..] else {
+            panic!("{:?}", display.quote_markers);
+        };
+        assert_eq!((&*number.text, &*bullet.text), ("2. ", "• "));
+        assert_eq!(number.block_index, line_of("b").block_index);
+        assert_eq!(bullet.block_index, line_of("c").block_index);
+        assert_eq!((number.level, bullet.level), (0, 1));
+
+        // The bar is where the text of the other items starts, for everything in the quote.
+        let bars = |text: &str| &display.layout_leaf_bars[line_of(text).block_index];
+        let offset = display.theme.quote_bar_offset;
+        assert_eq!(bars("b"), &[line_of("a").base_x + offset]);
+        assert_eq!(line_of("a").base_x, line_of("e").base_x);
+        assert_eq!(bars("b"), bars("d"));
+        assert_eq!(bars("b")[0], bars("c")[0]);
+        assert!(number.x < bars("b")[0] && line_of("b").base_x < bullet.x);
+        assert!(bullet.x < bars("c")[1] && bars("c")[1] < line_of("c").base_x);
+    }
+
+    #[test]
+    fn titles_of_nested_alerts_are_above_each_other() {
+        let display = alerts(
+            "> > [!TIP]\n> > > [!NOTE]\n> > > a\n",
+            Theme::default(),
+            400,
+        );
+        let [tip, note] = &display.alert_titles[..] else {
+            panic!("{:?}", display.alert_titles);
+        };
+        assert_eq!((tip.level, note.level), (1, 2));
+        assert!(tip.x < note.x && tip.y < note.y && note.y < display.layout_lines[0].y);
+        let tops = [0, 1, 2].map(|level| display.top_of_titles(0, level));
+        assert_eq!(tops, [Some(tip.y), Some(tip.y), Some(note.y)]);
+    }
+
+    #[test]
+    fn clicking_the_title_of_an_alert_goes_to_its_start() {
+        let mut display = alerts("a\n\n> [!TIP]\n> Text\n", Theme::default(), 400);
+        let title = display.alert_titles[0].clone();
+        let position = display.xy_to_position(title.x + 20, title.y + 1);
+        assert_eq!(position, display.pos_at_index(1, 0));
+        display.set_scroll(10);
+        let position = display.xy_to_position(title.x + 20, title.y - 9);
+        assert_eq!(position, display.pos_at_index(1, 0));
+    }
+
+    #[test]
+    fn scrolling_to_the_start_of_an_alert_shows_its_title() {
+        let md = format!("> [!TIP]\n> Text\n\n{}", "word\n\n".repeat(50));
+        let mut display = alerts(&md, Theme::default(), 200);
+        display.set_scroll(300);
+        display.ensure_cursor_visible(&mut TestRenderContext::new_with_focus());
+        assert!(display.scroll_offset() <= display.alert_titles[0].y);
+    }
+
+    #[test]
+    fn footnotes_are_shown_below_the_text() {
+        let md = "a[^2] b[^1]\n\n[^1]: One\n\n    - x\n[^2]: Two[^3]\n[^3]: Three\n[^4]: Four\n";
+        let hidden = alerts(md, Theme::default(), 100);
+        let theme = Theme {
+            footnote_color: Some(7),
+            ..Theme::default()
+        };
+        let mut display = alerts(md, theme, 100);
+        let area = display.footnotes.as_ref().unwrap();
+        let shown: Vec<_> = area
+            .renderer
+            .layout_blocks
+            .iter()
+            .map(Block::to_plain_text)
+            .collect();
+        assert_eq!(shown, ["Two[^]", "One", "x", "Three", "Four"]);
+        let runs = &area.renderer.layout_lines[0].runs;
+        assert_eq!(&*runs.last().unwrap().text, "³");
+        let run = &area.renderer.layout_lines[0].runs[1];
+        assert_eq!((&*run.text, run.font_color), ("Two", 7));
+        assert!(area.y > hidden.content_height() - Theme::default().padding_vertical);
+        assert!(display.content_height() > area.y);
+
+        // The caret and the mouse stay in the text.
+        let (y, height) = (area.y, display.content_height());
+        assert_eq!(display.layout_lines.len(), hidden.layout_lines.len());
+        assert_eq!(display.xy_to_position(30, y + 5).path, TreePath::root(0));
+        let mut ctx = TestRenderContext::new_with_focus();
+        display.move_cursor_visual_down(false, &mut ctx);
+        assert_eq!(display.editor().cursor().path, TreePath::root(0));
+
+        // They come into view with the last line.
+        assert!(height > 100);
+        display.ensure_cursor_visible(&mut ctx);
+        let scroll = display.scroll_offset();
+        let (cursor_y, _) = display.cursor_content_y(&mut ctx).unwrap();
+        assert!(cursor_y >= scroll);
+
+        display.editor_mut().set_document(tdoc::Document::new());
+        display.draw(&mut ctx);
+        assert!(display.footnotes.is_none());
+    }
+
+    #[test]
+    fn references_are_the_numbers_of_their_footnotes() {
+        // The fourth number takes as many bytes as the text it replaces.
+        let labels = 1..=12;
+        let mut md: String = labels.clone().map(|i| format!("a[^{i}] ")).collect();
+        md += "b[^1][^12]\n\n| c[^2] |\n|---|\n\n";
+        md.extend(labels.map(|i| format!("[^{i}]: Text\n")));
+        let theme = Theme {
+            footnote_color: Some(7),
+            ..Theme::default()
+        };
+        for width in [600, 100, 30, 1] {
+            let mut display = alerts(&md, Theme::default(), 400);
+            let hidden: String = display.layout_lines[0]
+                .runs
+                .iter()
+                .map(|run| &*run.text)
+                .collect();
+            assert!(hidden.starts_with("a[^] a[^]"));
+            display.set_theme(theme.clone());
+            display.resize(0, 0, width, 400);
+            let mut ctx = TestRenderContext::new_with_focus();
+            display.layout(&mut ctx);
+            let runs = || display.layout_lines.iter().flat_map(|line| &line.runs);
+            let numbers: Vec<_> = runs().filter(|run| run.replaced).collect();
+            let texts: Vec<_> = numbers.iter().map(|run| &*run.text).collect();
+            let expected = [
+                "¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹", "¹⁰", "¹¹", "¹²",
+            ];
+            assert_eq!(texts[..12], expected);
+            assert_eq!(texts[12..], ["¹", ",¹²", "²"]);
+
+            // The caret is in front of a reference or behind it.
+            let length = display.layout_blocks[0].text_len();
+            for number in &numbers[..14] {
+                let (start, end) = number.char_range;
+                assert_eq!(end - start, 3);
+                for offset in start..=end {
+                    let shown = number.shown(0..offset - start).end;
+                    assert_eq!(
+                        shown,
+                        if offset == start {
+                            0
+                        } else {
+                            number.text.len()
+                        }
+                    );
+                }
+                assert_eq!(number.shown(1..2), 0..number.text.len());
+            }
+
+            // Moving, selecting, and searching work everywhere.
+            display.search("^]");
+            for offset in 0..=length {
+                let editor = display.editor_mut();
+                editor.set_cursor(DocumentPosition::new(0, offset));
+                let start = DocumentPosition::new(0, 0);
+                editor.set_selection(start, DocumentPosition::new(0, offset));
+                display.draw(&mut ctx);
+                display.move_cursor_visual_down(true, &mut ctx);
+                display.move_cursor_visual_up(false, &mut ctx);
+            }
         }
     }
 

@@ -24,6 +24,7 @@
 //! [Piki](https://github.com/roblillack/piki) editor.
 
 pub mod editor;
+pub mod footnotes;
 pub mod inline_convert;
 pub mod render_context;
 pub mod renderer;

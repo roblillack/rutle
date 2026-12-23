@@ -194,7 +194,7 @@ fn span_to_inline_internal(span: &Span, active: TextStyle, out: &mut Vec<InlineC
         InlineStyle::Strike => style.strikethrough = true,
         InlineStyle::Highlight => style.highlight = true,
         InlineStyle::Code => style.code = true,
-        InlineStyle::Link | InlineStyle::None => {}
+        InlineStyle::Link | InlineStyle::Footnote | InlineStyle::None => {}
     }
 
     if span.style == InlineStyle::Link {

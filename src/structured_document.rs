@@ -8,7 +8,10 @@
 
 use std::borrow::Cow;
 use std::cmp::min;
+use tdoc::AlertKind;
 use tdoc::inline::{InlineStyle, Span};
+
+use super::footnotes;
 
 /// Text styling (semantic, not syntactic)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -48,7 +51,8 @@ impl TextStyle {
     }
 }
 
-/// The text that stands for a span with a source, or `None` for all others. It is
+/// The text that stands for a span with a source or a reference to a footnote, or `None`
+/// for all others. It is
 /// never empty, because there would be no way to select or delete the unit then:
 /// comments, which don't have any text, show their source instead.
 pub(crate) fn raw_unit_text(span: &Span) -> Option<String> {
@@ -59,6 +63,9 @@ pub(crate) fn raw_unit_text(span: &Span) -> Option<String> {
         }
     }
 
+    if span.style == InlineStyle::Footnote {
+        return Some(footnotes::SHOWN.to_string());
+    }
     let raw = span.raw.as_ref()?;
     let mut text = String::new();
     collect(span, &mut text);
@@ -90,7 +97,8 @@ pub struct TextRun {
     pub style: TextStyle,
     /// Set if the run is a *raw unit*: it stands for markup that `tdoc` has no
     /// equivalent for, such as an image or an HTML tag in a Markdown document (see
-    /// [`Span::raw`]). `text` is only what that looks like. The unit can be
+    /// [`Span::raw`]), or for a reference to a footnote. `text` is only what that
+    /// looks like. The unit can be
     /// selected, styled, moved and deleted, but only as a whole.
     pub raw: Option<Box<Span>>,
 }
@@ -104,7 +112,8 @@ impl TextRun {
         }
     }
 
-    /// A raw unit for a span that has a source, or `None` for all others.
+    /// A raw unit for a span that has a source or refers to a footnote, or `None` for
+    /// all others.
     pub fn from_raw_span(span: &Span, style: TextStyle) -> Option<Self> {
         Some(TextRun {
             text: raw_unit_text(span)?,
@@ -243,6 +252,10 @@ pub enum BlockType {
         language: Option<String>,
     },
     BlockQuote,
+    /// An alert, such as a note. The text in one is laid out like that of a quote.
+    Alert {
+        kind: AlertKind,
+    },
     ListItem {
         ordered: bool,
         /// 1-based ordinal for ordered lists, derived from tree position.

@@ -24,7 +24,7 @@ use std::cmp::Ordering;
 pub enum PathSegment {
     /// Index into `Document.paragraphs`. Only ever the first segment of a path.
     Paragraph(usize),
-    /// Index into a `Quote`'s `children`.
+    /// Index into the `children` of a `Quote` or `Alert`.
     QuoteChild(usize),
     /// Index into a list's `entries[entry]`, then the `para`-th paragraph of that entry.
     ListEntry { entry: usize, para: usize },
