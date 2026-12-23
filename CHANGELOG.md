@@ -43,9 +43,12 @@ While pre-1.0, the minor version is bumped for breaking changes.
   their superscript numbers. The `footnotes` module reads and changes them. Copied text takes its footnotes along, and
   `Editor::adopt_footnotes()` does so for a frontend that inserts text on its own. (#29)
 - `tree_edit::para_at()` returns the paragraph at a path. (#29)
+- The cells of tables are aligned left, centered, or right, as specified in Markdown
+  documents. (#30)
 
 ### Changed
 
+- **Breaking:** `TableCell` gained the field `alignment`. (#30)
 - **Breaking:** `Theme` gained the fields `alert_colors` and `footnote_color`, and
   `BlockType` the variant `Alert`. (#29)
 - Tables behave like a paragraph with a single character: Delete removes the table the

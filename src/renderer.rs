@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
-use tdoc::{AlertKind, Paragraph};
+use tdoc::{AlertKind, Alignment, Paragraph};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// A search match in the document
@@ -1011,6 +1011,37 @@ impl From<&str> for RunText {
 impl fmt::Debug for RunText {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&**self, f)
+    }
+}
+
+/// Move the runs of a left-aligned line, so that it is aligned in the space up to
+/// `right`. Spaces at the end of the line don't count.
+fn align_line(
+    ctx: &mut dyn RenderContext,
+    line: &mut [VisualRun],
+    right: i32,
+    alignment: Option<Alignment>,
+) {
+    if matches!(alignment, None | Some(Alignment::Left)) {
+        return;
+    }
+    let Some(last) = line.iter().rfind(|run| !run.text.trim_end().is_empty()) else {
+        return;
+    };
+    let text = last.text.trim_end();
+    let width = if text.len() == last.text.len() {
+        last.width
+    } else {
+        ctx.text_width(text, last.font_type, last.font_style, last.font_size) as i32
+    };
+    // A word can be wider than the column.
+    let free = (right - last.x - width).max(0);
+    let offset = match alignment {
+        Some(Alignment::Center) => free / 2,
+        _ => free,
+    };
+    for run in line {
+        run.x += offset;
     }
 }
 
@@ -2996,6 +3027,11 @@ impl Renderer {
                 };
                 for run in lines.iter_mut().flatten() {
                     run.table_cell = Some((row_idx, col));
+                }
+                let alignment = row.cells.get(col).and_then(|cell| cell.alignment);
+                let right = col_x[col] + BORDER + pad_h + col_width[col];
+                for line in &mut lines {
+                    align_line(ctx, line, right, alignment);
                 }
                 cell_lines.push(lines);
             }
@@ -5016,6 +5052,7 @@ mod tests {
                             .iter()
                             .map(|c| {
                                 TdocTableCell::new(c.is_header)
+                                    .with_alignment(c.alignment)
                                     .with_content(inline_to_spans(&c.content))
                             })
                             .collect(),
@@ -6721,6 +6758,52 @@ The end.
         let (first, second) = (fills.next().unwrap(), fills.next().unwrap());
         assert_eq!(first.1, second.1);
         assert!(first.0 + first.1 < second.0);
+    }
+
+    #[test]
+    fn table_cells_are_aligned() {
+        let source = "| A | B | C | D |\n|---|:--|:-:|--:|\n\
+            | a wide cell | a wide cell | a wide cell | a wide cell |\n\
+            | x | x | x **y** | x **y** |\n";
+        let document = tdoc::markdown::parse(std::io::Cursor::new(source)).unwrap();
+        // With enough space, and with too little, so that the text is wrapped.
+        for width in [2000, 300] {
+            let mut display = Renderer::new(0, 0, width, 400);
+            *display.editor_mut() = Editor::with_tdoc(document.clone());
+            display.draw(&mut TestRenderContext::default());
+            let table = &display.table_layouts[0];
+            let pad = display.theme.table_cell_padding_h;
+            let space = |line: &LayoutLine, col: usize| {
+                let mut runs = line
+                    .runs
+                    .iter()
+                    .filter(|run| run.table_cell.unwrap().1 == col);
+                let first = runs.next()?;
+                let last = runs.next_back().unwrap_or(first);
+                let spaces = last.text.len() - last.text.trim_end().len();
+                let char_width = last.width / last.text.len() as i32;
+                let end = last.x + last.width - spaces as i32 * char_width;
+                Some((
+                    first.x - table.col_x[col] - 1 - pad,
+                    table.col_x[col + 1] - pad - end,
+                ))
+            };
+            for line in &display.layout_lines {
+                for col in 0..4 {
+                    let Some((left, right)) = space(line, col) else {
+                        continue;
+                    };
+                    match col {
+                        0 | 1 => assert_eq!(left, 0),
+                        2 => assert!((left - right).abs() <= 2, "{left} {right}"),
+                        _ => assert!(right.abs() <= 1, "{right}"),
+                    }
+                }
+            }
+            let last = display.layout_lines.last().unwrap();
+            assert!(space(last, 2).unwrap().0 > 0);
+            assert!(space(last, 3).unwrap().0 > 0);
+        }
     }
 
     #[test]
