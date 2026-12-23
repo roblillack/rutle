@@ -28,15 +28,19 @@ use tdoc::Document;
 use tdoc::inline::{InlineStyle, Span};
 use tdoc::paragraph::{AlertKind, ChecklistItem, Paragraph};
 
-/// Whether a raw unit begins at byte `offset`, so that the caret is on it.
-fn is_on_raw_unit(runs: &[InlineContent], offset: usize) -> bool {
+/// Whether a raw unit begins at byte `offset`, so that the caret is on it. At the start of
+/// a link, `affinity` tells whether the caret is inside of the link.
+fn is_on_raw_unit(runs: &[InlineContent], offset: usize, affinity: Affinity) -> bool {
     let mut pos = 0;
     for item in runs {
         let end = pos + item.text_len();
         if (pos..end).contains(&offset) {
             return match item {
                 InlineContent::Text(run) => run.raw.is_some(),
-                InlineContent::Link { content, .. } => is_on_raw_unit(content, offset - pos),
+                InlineContent::Link { content, .. } => {
+                    (offset > pos || affinity == Affinity::Right)
+                        && is_on_raw_unit(content, offset - pos, affinity)
+                }
                 InlineContent::HardBreak => false,
             };
         }
@@ -346,7 +350,10 @@ impl Editor {
         // With reveal codes, the caret might be on a tag in front of the unit instead.
         let is_on_tag =
             self.reveal_codes && affinity == Affinity::Left && self.cursor_at_style_boundary();
-        if !is_on_tag && is_on_raw_unit(&runs, self.cursor.offset) {
+        // Without stops on both sides of its start, there is no way to step into a link.
+        let has_stops = self.reveal_codes || self.affinity_active();
+        let side = if has_stops { affinity } else { Affinity::Right };
+        if !is_on_tag && is_on_raw_unit(&runs, self.cursor.offset, side) {
             return inline_labels_at(&runs, self.cursor.offset, Affinity::Right);
         }
         // Text goes to the side of the link's tag the caret is on, see `insert_text`.
