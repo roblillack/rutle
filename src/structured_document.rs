@@ -8,8 +8,8 @@
 
 use std::borrow::Cow;
 use std::cmp::min;
-use tdoc::AlertKind;
 use tdoc::inline::{InlineStyle, Span};
+use tdoc::{AlertKind, Alignment};
 
 use super::footnotes;
 
@@ -211,16 +211,28 @@ impl InlineContent {
 }
 
 /// A single cell within a [`TableRow`]. Mirrors `tdoc`'s `TableCell`: it holds
-/// inline content and a flag distinguishing header cells from data cells.
+/// inline content, its alignment, and a flag distinguishing header cells from data
+/// cells.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableCell {
     pub is_header: bool,
+    /// How the content is aligned, or `None` for the default, which is left.
+    pub alignment: Option<Alignment>,
     pub content: Vec<InlineContent>,
 }
 
 impl TableCell {
     pub fn new(is_header: bool, content: Vec<InlineContent>) -> Self {
-        TableCell { is_header, content }
+        TableCell {
+            is_header,
+            alignment: None,
+            content,
+        }
+    }
+
+    pub fn with_alignment(mut self, alignment: Option<Alignment>) -> Self {
+        self.alignment = alignment;
+        self
     }
 
     /// Flatten the cell's content to plain text.

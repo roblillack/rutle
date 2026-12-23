@@ -792,7 +792,10 @@ fn table_rows_at(doc: &Document, path: &TreePath) -> Vec<TableRow> {
             TableRow::new(
                 row.cells
                     .iter()
-                    .map(|cell| TableCell::new(cell.is_header, spans_to_inline(&cell.content)))
+                    .map(|cell| {
+                        TableCell::new(cell.is_header, spans_to_inline(&cell.content))
+                            .with_alignment(cell.alignment)
+                    })
                     .collect(),
             )
         })
