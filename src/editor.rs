@@ -19,6 +19,7 @@ use super::reveal::{
 use super::structured_document::{
     Block, BlockType, InlineContent, TextRun, TextStyle, is_raw_block, normalize_plain_text,
 };
+use super::tree_blocks::{self, BlockRange};
 use super::tree_edit;
 use super::tree_path::PathSegment;
 use super::tree_path::{DocumentPosition, TreePath};
@@ -186,6 +187,9 @@ pub struct Editor {
     tdoc: Document,
     cursor: DocumentPosition,
     selection: Option<(DocumentPosition, DocumentPosition)>,
+    /// The blocks that are selected as a whole, and the selection that was made for them.
+    /// They only count as long as it is still there. See [`Editor::selected_blocks`].
+    selected_blocks: Option<(BlockRange, (DocumentPosition, DocumentPosition))>,
     paragraph_cb: Option<Box<dyn FnMut(BlockType) + 'static>>,
     undo_stack: Vec<EditorSnapshot>,
     redo_stack: Vec<EditorSnapshot>,
@@ -244,6 +248,7 @@ impl Editor {
             tdoc,
             cursor: DocumentPosition::start(),
             selection: None,
+            selected_blocks: None,
             paragraph_cb: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -1240,6 +1245,9 @@ impl Editor {
         if self.leaf_count() == 0 {
             return Err(EditError::EmptyDocument);
         }
+        if self.delete_selected_blocks() {
+            return Ok(());
+        }
         if self.selection.is_some() {
             return self.delete_selection();
         }
@@ -1360,6 +1368,9 @@ impl Editor {
         if self.leaf_count() == 0 {
             return Err(EditError::EmptyDocument);
         }
+        if self.delete_selected_blocks() {
+            return Ok(());
+        }
         if self.selection.is_some() {
             return self.delete_selection();
         }
@@ -1423,6 +1434,9 @@ impl Editor {
         if self.leaf_count() == 0 {
             return Err(EditError::EmptyDocument);
         }
+        if self.delete_selected_blocks() {
+            return Ok(());
+        }
         if self.selection.is_some() {
             return self.delete_selection();
         }
@@ -1447,6 +1461,9 @@ impl Editor {
     pub fn delete_word_forward(&mut self) -> EditResult {
         if self.leaf_count() == 0 {
             return Err(EditError::EmptyDocument);
+        }
+        if self.delete_selected_blocks() {
+            return Ok(());
         }
         if self.selection.is_some() {
             return self.delete_selection();
@@ -1866,8 +1883,14 @@ impl Editor {
     /// lists/quotes is a larger structural operation (this matches the gap with
     /// Pure's `selection_fragment`, which clones whole root paragraphs).
     ///
+    /// Blocks that are selected as a whole, see [`Self::selected_blocks`], are copied with
+    /// everything around their text.
+    ///
     /// The footnotes that the selection refers to are at the end.
     pub fn get_selection_document(&self) -> Option<Document> {
+        if let Some(range) = self.selected_blocks() {
+            return Some(self.with_footnotes(range.to_paragraphs(&self.tdoc)?));
+        }
         let (a, b) = self.selection.clone()?;
         let (start, end) = if a <= b { (a, b) } else { (b, a) };
         let paths = self.leaf_paths();
@@ -1916,26 +1939,31 @@ impl Editor {
         if paragraphs.is_empty() {
             None
         } else {
-            let mut references = footnotes::references(&paragraphs);
-            let mut index = 0;
-            let mut document = Document::new().with_paragraphs(paragraphs);
-            while let Some(label) = references.get(index).cloned() {
-                if footnotes::content(&document, &label).is_none()
-                    && let Some(content) = footnotes::content(&self.tdoc, &label)
-                {
-                    let content = content.to_vec();
-                    footnotes::set_content(&mut document, &label, content.clone());
-                    references.extend(footnotes::references(&content));
-                }
-                index += 1;
-            }
-            Some(document)
+            Some(self.with_footnotes(paragraphs))
         }
+    }
+
+    /// A document of these paragraphs and the footnotes they refer to.
+    fn with_footnotes(&self, paragraphs: Vec<Paragraph>) -> Document {
+        let mut references = footnotes::references(&paragraphs);
+        let mut index = 0;
+        let mut document = Document::new().with_paragraphs(paragraphs);
+        while let Some(label) = references.get(index).cloned() {
+            if footnotes::content(&document, &label).is_none()
+                && let Some(content) = footnotes::content(&self.tdoc, &label)
+            {
+                let content = content.to_vec();
+                footnotes::set_content(&mut document, &label, content.clone());
+                references.extend(footnotes::references(&content));
+            }
+            index += 1;
+        }
+        document
     }
 
     pub fn cut(&mut self) -> Result<String, EditError> {
         let text = self.get_selection_text();
-        if !text.is_empty() {
+        if !self.delete_selected_blocks() && !text.is_empty() {
             self.delete_selection()?;
         }
         Ok(text)
@@ -2227,12 +2255,40 @@ impl Editor {
     /// The kind of the alert the cursor is in. `None` if there is a quote inside it that the
     /// cursor is in.
     pub fn cursor_alert(&self) -> Option<&AlertKind> {
-        tree_edit::para_at(&self.tdoc, &self.cursor_quote_path()?)?.alert()
+        let path = match self.selected_blocks() {
+            Some(range) => range.single_paragraph()?.clone(),
+            None => self.cursor_quote_path()?,
+        };
+        tree_edit::para_at(&self.tdoc, &path)?.alert()
     }
 
     /// Change the kind of the alert the cursor is in, or turn it into a quote. A quote
-    /// becomes an alert, and everything else that is selected is put in one.
+    /// becomes an alert, and everything else that is selected is put in one. If blocks are
+    /// selected as a whole, this is about them, and not about what they are in.
     pub fn set_alert(&mut self, kind: Option<AlertKind>) -> EditResult {
+        if let Some(range) = self.selected_blocks() {
+            self.edit_blocks(&range, |doc| {
+                if let Some(path) = range.single_paragraph()
+                    && matches!(
+                        tree_edit::para_at(doc, path),
+                        Some(Paragraph::Quote { .. } | Paragraph::Alert { .. })
+                    )
+                {
+                    return tree_edit::set_alert(doc, path, kind).then(|| Some(range.clone()));
+                }
+                kind.as_ref()?;
+                let content = tree_blocks::nest(doc, &range, tree_edit::ContainerKind::Quote)?;
+                let quote = content.parent()?;
+                // Items are in a list that is in the quote.
+                let quote = match &content {
+                    BlockRange::Items { .. } => quote.parent()?,
+                    BlockRange::Paragraphs { .. } => quote,
+                };
+                tree_edit::set_alert(doc, quote.single_paragraph()?, kind);
+                Some(Some(content))
+            });
+            return Ok(());
+        }
         if self.cursor_quote_path().is_none() {
             if kind.is_none() {
                 return Ok(());
@@ -2896,6 +2952,283 @@ impl Editor {
         self.restore_cursor_by_leaf_index(idx, offset);
     }
 
+    // ----- Selected blocks -----------------------------------------------------------
+
+    /// The blocks that are selected as a whole, by [`Self::select_parent_block`] and the
+    /// like. The selection covers their text, but can't tell a quote from the only paragraph
+    /// in it. `None` as soon as the selection is another one.
+    pub fn selected_blocks(&self) -> Option<BlockRange> {
+        let (range, selection) = self.selected_blocks.as_ref()?;
+        if self.selection.as_ref() != Some(selection) {
+            return None;
+        }
+        // The document can be another one.
+        let is_there = range.exists(&self.tdoc)
+            && range.contains(&selection.0.path)
+            && range.contains(&selection.1.path);
+        is_there.then(|| range.clone())
+    }
+
+    /// The blocks that an action is about: the selected ones, those that any of the selected
+    /// text is in, or the one at the cursor.
+    pub fn target_blocks(&self) -> Option<BlockRange> {
+        if let Some(range) = self.selected_blocks() {
+            return Some(range);
+        }
+        let (start, end) = self.selection_or_cursor_range();
+        if start.path == end.path {
+            BlockRange::at_cursor(&self.tdoc, &start.path)
+        } else {
+            BlockRange::covering(&self.tdoc, &start.path, &end.path)
+        }
+    }
+
+    /// Select blocks as a whole. The cursor stays where it is if it is in one of them.
+    pub fn select_blocks(&mut self, range: BlockRange) -> bool {
+        let Some((first, last)) = range.leaves(&self.tdoc) else {
+            return false;
+        };
+        if !range.contains(&self.cursor.path) {
+            self.set_cursor(DocumentPosition::at(first.clone(), 0));
+        }
+        let len = self.leaf_text_len(&last);
+        self.set_selection(
+            DocumentPosition::at(first, 0),
+            DocumentPosition::at(last, len),
+        );
+        self.selected_blocks = self.selection.clone().map(|selection| (range, selection));
+        true
+    }
+
+    /// Select the block at the cursor, or the one around the blocks that are selected.
+    /// Returns whether there is one.
+    pub fn select_parent_block(&mut self) -> bool {
+        let range = match (self.selected_blocks(), &self.selection) {
+            (Some(range), _) => range.parent(),
+            (None, Some((start, end))) => BlockRange::covering(&self.tdoc, &start.path, &end.path),
+            (None, None) => BlockRange::innermost(&self.tdoc, &self.cursor.path),
+        };
+        range.is_some_and(|range| self.select_blocks(range))
+    }
+
+    /// Undo [`Self::select_parent_block`]: select the block that the cursor is in, one level
+    /// below the selected ones, or nothing if there is none. Returns whether any were
+    /// selected.
+    pub fn select_child_block(&mut self) -> bool {
+        let Some(range) = self.selected_blocks() else {
+            return false;
+        };
+        match range.child(&self.tdoc, &self.cursor.path) {
+            Some(child) => self.select_blocks(child),
+            None => {
+                self.clear_selection();
+                true
+            }
+        }
+    }
+
+    /// Select the block before or after the selected ones, in the same container. Returns
+    /// whether there is one.
+    pub fn select_sibling_block(&mut self, forward: bool) -> bool {
+        self.selected_blocks()
+            .and_then(|range| range.sibling(&self.tdoc, forward))
+            .is_some_and(|range| self.select_blocks(range))
+    }
+
+    /// Move the cursor to the start of the next paragraph, or to the end of the last one.
+    pub fn move_paragraph_down(&mut self) {
+        self.set_cursor(self.paragraph_down_position());
+    }
+
+    /// Move the cursor to the start of the paragraph, or of the previous one if it is there
+    /// already.
+    pub fn move_paragraph_up(&mut self) {
+        self.set_cursor(self.paragraph_up_position());
+    }
+
+    pub fn move_paragraph_down_extend(&mut self) {
+        self.extend_selection_to(self.paragraph_down_position());
+    }
+
+    pub fn move_paragraph_up_extend(&mut self) {
+        self.extend_selection_to(self.paragraph_up_position());
+    }
+
+    fn paragraph_down_position(&self) -> DocumentPosition {
+        match self.next_leaf(&self.cursor.path) {
+            Some(path) => DocumentPosition::at(path, 0),
+            None => {
+                let path = self.cursor.path.clone();
+                let len = self.leaf_text_len(&path);
+                DocumentPosition::at(path, len)
+            }
+        }
+    }
+
+    fn paragraph_up_position(&self) -> DocumentPosition {
+        let path = &self.cursor.path;
+        let previous = (self.cursor.offset == 0)
+            .then(|| self.prev_leaf(path))
+            .flatten();
+        DocumentPosition::at(previous.unwrap_or_else(|| path.clone()), 0)
+    }
+
+    /// Whether [`Self::nest`] works for this kind of container.
+    pub fn can_nest(&self, kind: tree_edit::ContainerKind) -> bool {
+        self.target_blocks()
+            .is_some_and(|range| tree_blocks::can_nest(&self.tdoc, &range, kind))
+    }
+
+    /// Put the [target blocks](Self::target_blocks) into a new container. Unlike with
+    /// [`Self::wrap_selection`], these can be anywhere, and nothing is lost. See
+    /// [`tree_blocks::nest`]. Returns whether the document changed.
+    pub fn nest(&mut self, kind: tree_edit::ContainerKind) -> bool {
+        self.target_blocks().is_some_and(|range| {
+            self.edit_blocks(&range, |doc| tree_blocks::nest(doc, &range, kind).map(Some))
+        })
+    }
+
+    /// Whether [`Self::outdent`] does something, and the same for all that is selected: text
+    /// in several containers, or inside and outside of one, has no level in common.
+    pub fn can_outdent(&self) -> bool {
+        if let Some(range) = self.selected_blocks() {
+            return tree_blocks::can_unnest(&self.tdoc, &range);
+        }
+        let (start, end) = self.selection_or_cursor_range();
+        let is_across_the_document = start.path.segments().first() != end.path.segments().first();
+        self.cursor_can_unnest() && !is_across_the_document
+    }
+
+    /// The path of the container that is selected as a whole.
+    pub fn selected_container(&self) -> Option<TreePath> {
+        let range = self.selected_blocks()?;
+        let path = range.single_paragraph()?;
+        tree_blocks::can_dissolve(&self.tdoc, path).then(|| path.clone())
+    }
+
+    /// Whether the selected container can become one of this kind without losing anything.
+    pub fn can_convert_selected_container(&self, kind: tree_edit::ContainerKind) -> bool {
+        self.selected_container()
+            .is_some_and(|path| tree_blocks::can_convert(&self.tdoc, &path, kind))
+    }
+
+    /// Turn the selected container into another kind. Returns whether the document changed.
+    pub fn convert_selected_container(&mut self, kind: tree_edit::ContainerKind) -> bool {
+        if !self.can_convert_selected_container(kind) {
+            return false;
+        }
+        let (Some(range), Some(path)) = (self.selected_blocks(), self.selected_container()) else {
+            return false;
+        };
+        self.edit_blocks(&range, |doc| {
+            tree_edit::convert_container(doc, &path, kind)?;
+            let siblings = |doc: &Document| {
+                let mut count = 0;
+                let mut range = BlockRange::paragraph(path.clone());
+                while let Some(next) = range.and_then(|range| range.sibling(doc, true)) {
+                    count += 1;
+                    range = Some(next);
+                }
+                count
+            };
+            let before = siblings(doc);
+            let merged = tree_edit::merge_adjacent_lists(doc, &path);
+            // It is a part of another list now if there was one next to it.
+            let is_alone = merged == path && siblings(doc) == before;
+            Some(if is_alone { Some(range.clone()) } else { None })
+        })
+    }
+
+    /// Remove the selected container, but keep what is in it. Returns whether the document
+    /// changed.
+    pub fn dissolve_selected_container(&mut self) -> bool {
+        let (Some(range), Some(path)) = (self.selected_blocks(), self.selected_container()) else {
+            return false;
+        };
+        self.edit_blocks(&range, |doc| {
+            tree_edit::dissolve_container(doc, &path).map(|_| None)
+        })
+    }
+
+    /// Delete the blocks that are selected as a whole. Returns whether there were any.
+    pub fn delete_selected_blocks(&mut self) -> bool {
+        let Some(range) = self.selected_blocks() else {
+            return false;
+        };
+        let index = range
+            .leaves(&self.tdoc)
+            .and_then(|(first, _)| self.leaf_index(&first));
+        if !tree_blocks::delete(&mut self.tdoc, &range) {
+            return false;
+        }
+        self.selection = None;
+        if self.leaf_count() == 0 {
+            self.tdoc.paragraphs.insert(0, Paragraph::new_text());
+        }
+        let leaves = self.leaf_paths();
+        self.cursor = match index.and_then(|index| leaves.get(index)) {
+            Some(path) => DocumentPosition::at(path.clone(), 0),
+            None => {
+                let path = leaves.last().cloned().unwrap_or_default();
+                let len = self.leaf_text_len(&path);
+                DocumentPosition::at(path, len)
+            }
+        };
+        self.normalize_cursor();
+        self.trigger_paragraph_change();
+        true
+    }
+
+    /// Run `edit` on the document, which returns `None` if nothing changed, or where the
+    /// blocks are now if it knows. It keeps the leaves in order, but not their paths, so the
+    /// cursor and the selection are put back by the number of the leaf.
+    fn edit_blocks(
+        &mut self,
+        range: &BlockRange,
+        edit: impl FnOnce(&mut Document) -> Option<Option<BlockRange>>,
+    ) -> bool {
+        let old_leaves = self.leaf_paths();
+        let numbers: Vec<usize> = (0..old_leaves.len())
+            .filter(|number| range.contains(&old_leaves[*number]))
+            .collect();
+        let (Some(first), Some(last)) = (numbers.first(), numbers.last()) else {
+            return false;
+        };
+        let had_selected_blocks = self.selected_blocks().is_some();
+        let Some(new_range) = edit(&mut self.tdoc) else {
+            return false;
+        };
+        let leaves = self.leaf_paths();
+        // Moving changes the order, but the blocks stay together.
+        let new_first = new_range
+            .as_ref()
+            .and_then(|range| leaves.iter().position(|path| range.contains(path)))
+            .unwrap_or(*first);
+        let new_position = |position: &DocumentPosition| {
+            let number = old_leaves.iter().position(|path| *path == position.path);
+            let number = number.map(|number| (number + new_first).saturating_sub(*first));
+            let path = number.and_then(|number| leaves.get(number));
+            DocumentPosition::at(path.cloned().unwrap_or_default(), position.offset)
+        };
+        self.cursor = new_position(&self.cursor);
+        self.selection = self
+            .selection
+            .as_ref()
+            .map(|(start, end)| (new_position(start), new_position(end)));
+        self.normalize_cursor();
+        if had_selected_blocks {
+            let new_last = new_first + last - first;
+            let new_range = new_range.or_else(|| {
+                BlockRange::covering(&self.tdoc, leaves.get(new_first)?, leaves.get(new_last)?)
+            });
+            if let Some(range) = new_range {
+                self.select_blocks(range);
+            }
+        }
+        self.trigger_paragraph_change();
+        true
+    }
+
     // ----- Block-model queries / container ops (menu-facing) -------------------------
 
     /// The effective (pseudo-leaf) block type at the cursor — the type `set_block_type`
@@ -2911,6 +3244,8 @@ impl Editor {
 
     /// Whether the cursor's leaf can be lifted out of its container one level (`[`), or —
     /// inside a definition list — turned from a definition into the next term.
+    ///
+    /// This is only about the cursor. See [`Self::can_outdent`] for the selection.
     pub fn cursor_can_unnest(&self) -> bool {
         match self.cursor.path.last() {
             Some(
@@ -2931,6 +3266,11 @@ impl Editor {
     /// term (become a paragraph of the definition above), or a top-level paragraph or
     /// selection adjacent to a container (nest into it).
     pub fn cursor_can_indent(&self) -> bool {
+        if let Some(BlockRange::Paragraphs { first, .. }) = self.selected_blocks()
+            && sibling_index(&first).is_some()
+        {
+            return self.can_nest_selection_into_adjacent();
+        }
         if let Some(PathSegment::DefinitionTerm { item, term }) = self.cursor.path.last() {
             // Only the list's very first term has nothing above it to join; a later term of
             // the first item splits that item and joins the half left above it.
@@ -2944,6 +3284,13 @@ impl Editor {
     /// single quote's children. Returned as `(first_path, s, e)` (`first_path` locates the
     /// sibling vec). `None` if the endpoints are in different containers or inside a list item.
     fn selection_sibling_range(&self) -> Option<(TreePath, usize, usize)> {
+        if let Some(range) = self.selected_blocks() {
+            let BlockRange::Paragraphs { first, last } = range else {
+                return None;
+            };
+            let index = sibling_index(&first)?;
+            return Some((first, index, last));
+        }
         let (start, end) = self.selection_or_cursor_range();
         // Both endpoints must live directly in the same parent container.
         let sp = start.path.segments();
@@ -2970,7 +3317,44 @@ impl Editor {
 
     /// Indent (`]` / Tab): nest a list/checklist item one level deeper, or nest the selected
     /// top-level paragraph(s) into an adjacent container.
+    ///
+    /// Blocks that are selected as a whole stay selected.
     pub fn indent(&mut self) -> EditResult {
+        let Some(range) = self.selected_blocks() else {
+            return self.indent_selection();
+        };
+        let before = self.tdoc.clone();
+        let cursor = self.cursor.clone();
+        let old_leaves = self.leaf_paths();
+        self.indent_selection()?;
+        if self.tdoc == before {
+            self.cursor = cursor;
+            self.select_blocks(range);
+            return Ok(());
+        }
+        // The leaves are still in the same order.
+        let leaves = self.leaf_paths();
+        let number = old_leaves.iter().position(|path| *path == cursor.path);
+        if let Some(path) = number.and_then(|number| leaves.get(number)) {
+            self.cursor = DocumentPosition::at(path.clone(), cursor.offset);
+        }
+        let first = old_leaves.iter().position(|path| range.contains(path));
+        let last = old_leaves.iter().rposition(|path| range.contains(path));
+        if let (Some(first), Some(last)) = (first, last)
+            && let (Some(first), Some(last)) = (leaves.get(first), leaves.get(last))
+            && let Some(range) = BlockRange::covering(&self.tdoc, first, last)
+        {
+            self.select_blocks(range);
+        }
+        Ok(())
+    }
+
+    fn indent_selection(&mut self) -> EditResult {
+        if let Some(BlockRange::Paragraphs { first, .. }) = self.selected_blocks()
+            && sibling_index(&first).is_some()
+        {
+            return self.nest_selection_into_adjacent();
+        }
         if self.cursor_is_list_item() {
             self.indent_list_item()
         } else if matches!(
@@ -2988,7 +3372,15 @@ impl Editor {
     /// Outdent (`[` / Shift-Tab): the counterpart to [`Self::indent`]. Inside a definition
     /// list a definition paragraph becomes the next term; everywhere else this lifts a
     /// list/checklist/quote leaf out one level.
+    ///
+    /// Blocks that are selected as a whole leave the container that they are in.
     pub fn outdent(&mut self) -> EditResult {
+        if let Some(range) = self.selected_blocks() {
+            self.edit_blocks(&range, |doc| {
+                tree_blocks::unnest(doc, &range).then_some(None)
+            });
+            return Ok(());
+        }
         if matches!(
             self.cursor.path.last(),
             Some(PathSegment::DefinitionPara { .. })
@@ -3567,6 +3959,11 @@ impl Editor {
     }
 
     fn move_block_or_selection(&mut self, up: bool) -> Result<bool, EditError> {
+        if let Some(range) = self.selected_blocks() {
+            return Ok(self.edit_blocks(&range, |doc| {
+                tree_blocks::move_range(doc, &range, up).map(Some)
+            }));
+        }
         if self.selection.is_some()
             && let Some(changed) = self.move_selected_blocks(up)
         {

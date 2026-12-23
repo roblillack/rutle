@@ -49,6 +49,17 @@ While pre-1.0, the minor version is bumped for breaking changes.
   the layout, as `Renderer::editor_mut()` does. (#31)
 - `tree_walk::leaf_at()` returns the leaf at a path without walking the entire document.
   (#31)
+- Blocks can be selected as a whole, which tells a quote from the only paragraph in it.
+  `Editor::select_parent_block()`, `select_child_block()`, and `select_sibling_block()` walk
+  the tree, and `selected_blocks()` returns the `BlockRange` that is selected. Moving,
+  indenting, outdenting, copying, and deleting are about these blocks then, as is
+  `set_alert()`. (#32)
+- `Editor::nest()` puts the blocks at the cursor or in the selection into a new container right
+  where they are, unlike `wrap_selection()`, which takes whole top-level blocks. `can_nest()`
+  tells if that is possible without losing anything. (#32)
+- `Editor::convert_selected_container()`, `dissolve_selected_container()`, and
+  `can_outdent()`, which is about all of the selection. (#32)
+- `Editor::move_paragraph_up()`, `move_paragraph_down()`, and the same with `_extend`. (#32)
 
 ### Changed
 
@@ -95,6 +106,11 @@ While pre-1.0, the minor version is bumped for breaking changes.
 
 ### Fixed
 
+- Outdenting an item of a nested list keeps the text in order if there is something below that
+  list or the item around it. An item of a checklist in a list that is itself nested is no
+  longer lost. (#32)
+- Indenting next to a checklist no longer flattens tables, headings, and other blocks that
+  checklist items can't hold. (#32)
 - List items that start with a quote have a marker, and the bars of quotes in list items
   are always where the text of the item starts. They used to be in the wrong place next to
   wide markers and nested lists. `LeafInfo::quote_markers` has these markers. (#29)

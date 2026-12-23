@@ -15,13 +15,13 @@ use super::tree_path::{PathSegment, TreePath};
 use super::tree_walk;
 
 /// A mutable reference to a resolved tree node.
-enum NodeMut<'a> {
+pub(crate) enum NodeMut<'a> {
     Para(&'a mut Paragraph),
     Check(&'a mut ChecklistItem),
 }
 
 /// Descend to the node at `path` (a `Paragraph` or a `ChecklistItem`).
-fn node_at_mut<'a>(doc: &'a mut Document, path: &TreePath) -> Option<NodeMut<'a>> {
+pub(crate) fn node_at_mut<'a>(doc: &'a mut Document, path: &TreePath) -> Option<NodeMut<'a>> {
     let mut segs = path.0.iter();
     let PathSegment::Paragraph(i) = segs.next()? else {
         return None;
@@ -59,13 +59,13 @@ fn node_at_mut<'a>(doc: &'a mut Document, path: &TreePath) -> Option<NodeMut<'a>
 }
 
 /// A shared reference to a resolved tree node (immutable counterpart of [`NodeMut`]).
-enum NodeRef<'a> {
+pub(crate) enum NodeRef<'a> {
     Para(&'a Paragraph),
     Check(&'a ChecklistItem),
 }
 
 /// Descend to the node at `path` (a `Paragraph` or a `ChecklistItem`), read-only.
-fn node_at<'a>(doc: &'a Document, path: &TreePath) -> Option<NodeRef<'a>> {
+pub(crate) fn node_at<'a>(doc: &'a Document, path: &TreePath) -> Option<NodeRef<'a>> {
     let mut segs = path.0.iter();
     let PathSegment::Paragraph(i) = segs.next()? else {
         return None;
@@ -99,7 +99,7 @@ fn node_at<'a>(doc: &'a Document, path: &TreePath) -> Option<NodeRef<'a>> {
     Some(cur)
 }
 
-fn parent_path(path: &TreePath) -> TreePath {
+pub(crate) fn parent_path(path: &TreePath) -> TreePath {
     TreePath(path.0[..path.0.len().saturating_sub(1)].to_vec())
 }
 
@@ -971,7 +971,7 @@ fn list_ordered(p: &Paragraph) -> Option<bool> {
     }
 }
 
-fn new_list(ordered: bool, entries: Vec<Vec<Paragraph>>) -> Paragraph {
+pub(crate) fn new_list(ordered: bool, entries: Vec<Vec<Paragraph>>) -> Paragraph {
     if ordered {
         Paragraph::new_ordered_list().with_entries(entries)
     } else {
@@ -1573,7 +1573,7 @@ fn set_node(doc: &mut Document, path: &TreePath, replacement: Paragraph) -> Opti
 }
 
 /// The path of the `idx`-th sibling in the container that holds the node at `node_path`.
-fn container_child_path(node_path: &TreePath, idx: usize) -> TreePath {
+pub(crate) fn container_child_path(node_path: &TreePath, idx: usize) -> TreePath {
     match node_path.0.last() {
         Some(PathSegment::QuoteChild(_)) => {
             parent_path(node_path).child(PathSegment::QuoteChild(idx))
@@ -1598,7 +1598,7 @@ fn container_child_path(node_path: &TreePath, idx: usize) -> TreePath {
 /// paragraphs, a quote's children, a list entry's paragraph vec, or a definition's paragraph
 /// vec (so a container nested inside a list item or a definition can be spliced too). Returns
 /// the base index of the replacement.
-fn container_splice(
+pub(crate) fn container_splice(
     doc: &mut Document,
     node_path: &TreePath,
     replacement: Vec<Paragraph>,
@@ -2099,7 +2099,7 @@ pub fn container_child_count_at(doc: &Document, container_path: &TreePath) -> Op
 /// Shift the single child just outside the `[first, last]` run to the run's far side, moving
 /// the run one step within `vec`: the child before the run moves to just after it (`up`), or
 /// the child after the run moves to just before it. No-op (false) at the vec's edge.
-fn rotate_run<T>(vec: &mut Vec<T>, first: usize, last: usize, up: bool) -> bool {
+pub(crate) fn rotate_run<T>(vec: &mut Vec<T>, first: usize, last: usize, up: bool) -> bool {
     if up {
         if first == 0 || last >= vec.len() {
             return false;
@@ -2368,7 +2368,7 @@ fn quote_part(alert: &Option<AlertKind>, children: Vec<Paragraph>) -> Option<Par
 /// Lift the quote-child run `[first, last]` out of the quote at `quote_path` into the quote's
 /// container (each child becomes a plain paragraph), splitting the quote around it. Returns the
 /// lifted run's new `(container, first, last)`.
-fn cross_out_quote_run(
+pub(crate) fn cross_out_quote_run(
     doc: &mut Document,
     quote_path: &TreePath,
     first: usize,
@@ -2411,7 +2411,7 @@ pub enum ContainerKind {
     Checklist,
 }
 
-fn container_kind_of(p: &Paragraph) -> Option<ContainerKind> {
+pub(crate) fn container_kind_of(p: &Paragraph) -> Option<ContainerKind> {
     match p {
         Paragraph::Quote { .. } => Some(ContainerKind::Quote),
         Paragraph::OrderedList { .. } => Some(ContainerKind::Ordered),
@@ -2672,8 +2672,21 @@ pub fn has_adjacent_container(
     if e >= vec.len() {
         return false;
     }
-    (s > 0 && vec.get(s - 1).is_some_and(is_container_para))
-        || (e + 1 < vec.len() && vec.get(e + 1).is_some_and(is_container_para))
+    let Some(run) = vec.get(s..=e) else {
+        return false;
+    };
+    (s > 0 && vec.get(s - 1).is_some_and(|p| can_take_in(p, run)))
+        || vec.get(e + 1).is_some_and(|p| can_take_in(p, run))
+}
+
+/// Whether `container` is one that these paragraphs can become a part of without losing
+/// anything. Checklist items hold only text, and other items below it.
+fn can_take_in(container: &Paragraph, paragraphs: &[Paragraph]) -> bool {
+    is_container_para(container)
+        && (!matches!(container, Paragraph::Checklist { .. })
+            || paragraphs
+                .iter()
+                .all(|p| matches!(p, Paragraph::Text { .. })))
 }
 
 /// Move the sibling paragraphs `[s, e]` (in the container that holds `first_child_path`) into
@@ -2693,8 +2706,11 @@ pub fn nest_paragraphs_into_adjacent(
     if e >= vec.len() {
         return false;
     }
-    let preceding = s > 0 && vec.get(s - 1).is_some_and(is_container_para);
-    let following = e + 1 < vec.len() && vec.get(e + 1).is_some_and(is_container_para);
+    let Some(run) = vec.get(s..=e) else {
+        return false;
+    };
+    let preceding = s > 0 && vec.get(s - 1).is_some_and(|p| can_take_in(p, run));
+    let following = vec.get(e + 1).is_some_and(|p| can_take_in(p, run));
     if !preceding && !following {
         return false;
     }
@@ -3471,11 +3487,14 @@ fn outdent_list_item_inner(
                     NodeMut::Para(
                         Paragraph::OrderedList { entries } | Paragraph::UnorderedList { entries },
                     ) => {
-                        if inner_empty
-                            && let Some(outer_entry) = entries.get_mut(outer_e)
+                        if let Some(outer_entry) = entries.get_mut(outer_e)
                             && outer_para < outer_entry.len()
                         {
-                            outer_entry.remove(outer_para);
+                            // What is below the inner list stays below the item.
+                            moved.extend(outer_entry.split_off(outer_para + 1));
+                            if inner_empty {
+                                outer_entry.remove(outer_para);
+                            }
                         }
                         if outer_e < entries.len() {
                             entries.insert(outer_e + 1, moved);
@@ -3630,10 +3649,10 @@ fn exit_checklist_to_container(
 
 /// Lift a checklist item out of a checklist that is nested inside an ordered/unordered list
 /// entry, up to the outer list's container — as a checklist positioned right after the outer
-/// list (joining an adjacent checklist there), keeping its checkbox. Following siblings in the
+/// entry (joining an adjacent checklist there), keeping its checkbox. Following siblings in the
 /// sub-checklist become the lifted item's children. The inverse of nesting a checklist under a
 /// bullet item. `oe`/`op` locate the checklist within the outer list entry. Returns the lifted
-/// item's new path, or `None` if the outer list is itself nested in a list entry (unsupported).
+/// item's new path.
 fn exit_nested_checklist_item(
     doc: &mut Document,
     checklist_path: &TreePath,
@@ -3654,40 +3673,52 @@ fn exit_nested_checklist_item(
         }
         _ => return None,
     };
-    // If the sub-checklist is now empty, remove it from the outer list entry.
-    let emptied = matches!(
-        node_at_mut(doc, checklist_path),
-        Some(NodeMut::Para(Paragraph::Checklist { items })) if items.is_empty()
-    );
+    // Split the outer list below the item, so that the text stays in order. What is below the
+    // sub-checklist starts another entry.
     let outer_list_path = parent_path(checklist_path);
-    if emptied {
-        match node_at_mut(doc, &outer_list_path)? {
-            NodeMut::Para(
-                Paragraph::OrderedList { entries } | Paragraph::UnorderedList { entries },
-            ) => {
-                if let Some(entry) = entries.get_mut(oe)
-                    && op < entry.len()
-                {
-                    entry.remove(op);
-                }
-            }
-            _ => return None,
-        }
+    let NodeMut::Para(outer_list) = node_at_mut(doc, &outer_list_path)? else {
+        return None;
+    };
+    let ordered = list_ordered(outer_list)?;
+    let (Paragraph::OrderedList { entries } | Paragraph::UnorderedList { entries }) = outer_list
+    else {
+        return None;
+    };
+    let mut after = entries.split_off(oe + 1);
+    let entry = entries.get_mut(oe)?;
+    let rest = entry.split_off(op + 1);
+    if !rest.is_empty() {
+        after.insert(0, rest);
     }
-    // Place the lifted item as a checklist just after the outer list, joining an adjacent
-    // checklist there if present (so a whole selected run collects into one checklist as the
-    // items are lifted bottom-up).
-    let (vec, idx) = sibling_vec_mut(doc, &outer_list_path)?;
-    let after = idx + 1;
-    if let Some(Paragraph::Checklist { items }) = vec.get_mut(after) {
+    if matches!(entry.last(), Some(Paragraph::Checklist { items }) if items.is_empty()) {
+        entry.pop();
+    }
+    if entry.is_empty() {
+        entries.pop();
+    }
+    let has_before = !entries.is_empty();
+
+    // Join an adjacent checklist if present, so a whole selected run collects into one
+    // checklist as the items are lifted bottom-up.
+    let (vec, idx) = crate::tree_blocks::siblings_mut(doc, &outer_list_path)?;
+    let at = if has_before { idx + 1 } else { idx };
+    if !has_before {
+        vec.remove(idx);
+    }
+    if after.is_empty()
+        && let Some(Paragraph::Checklist { items }) = vec.get_mut(at)
+    {
         items.insert(0, moved);
     } else {
         vec.insert(
-            after,
+            at,
             Paragraph::new_checklist().with_checklist_items(vec![moved]),
         );
+        if !after.is_empty() {
+            vec.insert(at + 1, new_list(ordered, after));
+        }
     }
-    Some(with_last_index(&outer_list_path, after).child(PathSegment::ChecklistItem(0)))
+    Some(container_child_path(&outer_list_path, at).child(PathSegment::ChecklistItem(0)))
 }
 
 /// Remove the list/checklist item at `item_path` from its *immediate* list, placing its

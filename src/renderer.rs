@@ -1257,6 +1257,41 @@ impl CursorMut<'_> {
         self.0.move_word_right_extend();
     }
 
+    /// See [`Editor::move_paragraph_up`].
+    pub fn move_paragraph_up(&mut self) {
+        self.0.move_paragraph_up();
+    }
+
+    /// See [`Editor::move_paragraph_down`].
+    pub fn move_paragraph_down(&mut self) {
+        self.0.move_paragraph_down();
+    }
+
+    /// See [`Editor::move_paragraph_up_extend`].
+    pub fn move_paragraph_up_extend(&mut self) {
+        self.0.move_paragraph_up_extend();
+    }
+
+    /// See [`Editor::move_paragraph_down_extend`].
+    pub fn move_paragraph_down_extend(&mut self) {
+        self.0.move_paragraph_down_extend();
+    }
+
+    /// See [`Editor::select_parent_block`].
+    pub fn select_parent_block(&mut self) -> bool {
+        self.0.select_parent_block()
+    }
+
+    /// See [`Editor::select_child_block`].
+    pub fn select_child_block(&mut self) -> bool {
+        self.0.select_child_block()
+    }
+
+    /// See [`Editor::select_sibling_block`].
+    pub fn select_sibling_block(&mut self, forward: bool) -> bool {
+        self.0.select_sibling_block(forward)
+    }
+
     /// See [`Editor::clear_selection`].
     pub fn clear_selection(&mut self) {
         self.0.clear_selection();
