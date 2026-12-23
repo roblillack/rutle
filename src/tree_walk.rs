@@ -170,6 +170,8 @@ fn walk_para(
         Paragraph::DefinitionList { items } => {
             walk_definition_list(items, &path, list_depth, quote_depth, def_depth, out)
         }
+        // They are not shown. See `footnotes`.
+        Paragraph::Footnote { .. } => {}
     }
 }
 

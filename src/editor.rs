@@ -10,6 +10,7 @@
 // links, moves, paste of multi-paragraph content) are stubbed and land in Phase 2/3 — see
 // the `// TODO(phase2)` markers.
 
+use super::footnotes;
 use super::inline_convert::{inline_to_spans, spans_to_inline};
 use super::reveal::{
     RevealStyle, clear_reveal_style, link_edge_at, next_tag_boundary, prev_tag_boundary,
@@ -27,10 +28,28 @@ use tdoc::Document;
 use tdoc::inline::{InlineStyle, Span};
 use tdoc::paragraph::{AlertKind, ChecklistItem, Paragraph};
 
+/// Whether a raw unit begins at byte `offset`, so that the caret is on it.
+fn is_on_raw_unit(runs: &[InlineContent], offset: usize) -> bool {
+    let mut pos = 0;
+    for item in runs {
+        let end = pos + item.text_len();
+        if (pos..end).contains(&offset) {
+            return match item {
+                InlineContent::Text(run) => run.raw.is_some(),
+                InlineContent::Link { content, .. } => is_on_raw_unit(content, offset - pos),
+                InlineContent::HardBreak => false,
+            };
+        }
+        pos = end;
+    }
+    false
+}
+
 /// Inline-style labels active at byte `offset` within a leaf's flat runs, outermost
 /// first. At a run boundary `affinity` selects which side is read: `Left` inherits the
 /// run ending there (so a cursor resting at the end of a bold word still reads as bold —
-/// matching classic Pure), `Right` the run beginning there.
+/// matching classic Pure), `Right` the run beginning there. Raw units have a label of their
+/// own only where they begin, as text typed behind one never becomes a part of it.
 fn inline_labels_at(
     runs: &[InlineContent],
     offset: usize,
@@ -49,9 +68,12 @@ fn inline_labels_at(
             return match item {
                 InlineContent::Text(run) => {
                     let mut labels = style_labels(run.style);
-                    if let Some(span) = &run.raw {
+                    if let Some(span) = &run.raw
+                        && offset < pos + len
+                    {
                         labels.push(match span.style {
                             InlineStyle::Link => "Image",
+                            InlineStyle::Footnote => "Footnote",
                             _ => "Markup",
                         });
                     }
@@ -207,6 +229,7 @@ impl Editor {
 
     /// Create an editor wrapping an existing tdoc document.
     pub fn with_tdoc(mut tdoc: Document) -> Self {
+        footnotes::gather(&mut tdoc.paragraphs);
         tree_edit::fill_empty_alerts(&mut tdoc.paragraphs);
         let baseline = EditorSnapshot {
             tdoc: tdoc.clone(),
@@ -233,7 +256,7 @@ impl Editor {
         editor
     }
 
-    /// The authoritative document tree.
+    /// The authoritative document tree. Its [`footnotes`] are at the end.
     pub fn document(&self) -> &Document {
         &self.tdoc
     }
@@ -248,6 +271,7 @@ impl Editor {
     /// clears undo/redo history, making the new document the undo baseline.
     pub fn set_document(&mut self, document: Document) {
         self.tdoc = document;
+        footnotes::gather(&mut self.tdoc.paragraphs);
         tree_edit::fill_empty_alerts(&mut self.tdoc.paragraphs);
         self.cursor = DocumentPosition::start();
         self.selection = None;
@@ -258,6 +282,7 @@ impl Editor {
 
     /// Re-clamp the caret after the document was mutated through `document_mut`.
     pub fn after_external_change(&mut self) {
+        footnotes::gather(&mut self.tdoc.paragraphs);
         self.normalize_cursor();
         self.trigger_paragraph_change();
     }
@@ -312,11 +337,18 @@ impl Editor {
 
     /// Inline-style breadcrumb labels at the cursor — e.g. `["Bold"]`, `["Link"]`,
     /// or `["Link", "Bold"]` for a bold link — outermost first. Empty when the
-    /// cursor sits on unstyled text. Used by a status-bar breadcrumb; mirrors the
+    /// cursor sits on unstyled text. A raw unit has a label if the cursor is on it, but
+    /// not if it is right behind. Used by a status-bar breadcrumb; mirrors the
     /// inline portion of classic Pure's cursor breadcrumb.
     pub fn cursor_inline_labels(&self) -> Vec<&'static str> {
         let runs = tree_walk::leaf_inline(&self.tdoc, &self.cursor.path);
         let mut affinity = self.cursor_affinity;
+        // With reveal codes, the caret might be on a tag in front of the unit instead.
+        let is_on_tag =
+            self.reveal_codes && affinity == Affinity::Left && self.cursor_at_style_boundary();
+        if !is_on_tag && is_on_raw_unit(&runs, self.cursor.offset) {
+            return inline_labels_at(&runs, self.cursor.offset, Affinity::Right);
+        }
         // Text goes to the side of the link's tag the caret is on, see `insert_text`.
         if self.reveal_codes
             && let Some((is_start, _)) = link_edge_at(&runs, self.cursor.offset)
@@ -632,6 +664,15 @@ impl Editor {
         }
     }
 
+    /// Runs `edit` while there are no footnotes, for edits that depend on what comes after
+    /// a block.
+    fn without_footnotes<R>(&mut self, edit: impl FnOnce(&mut Self) -> R) -> R {
+        let mut footnotes = footnotes::split_off(&mut self.tdoc);
+        let result = edit(self);
+        self.tdoc.paragraphs.append(&mut footnotes);
+        result
+    }
+
     /// Edit the inline runs of the leaf at `path` in place. The closure receives the
     /// leaf's content as flat runs; the result is written back as spans. No-op (and the
     /// closure still runs on a throwaway copy) for tables / invalid paths.
@@ -741,6 +782,7 @@ impl Editor {
     }
 
     fn normalize_cursor(&mut self) {
+        footnotes::settle(&mut self.tdoc.paragraphs);
         self.cursor = tree_walk::clamp_position(&self.tdoc, &self.cursor);
         // Any cursor move other than reveal-tag stepping lands "before" the tags;
         // the two horizontal movers restore the stepped value after calling this.
@@ -1096,6 +1138,10 @@ impl Editor {
     /// continues below it; an empty paragraph is appended when the rule would
     /// otherwise be the document's last block.
     pub fn insert_horizontal_rule(&mut self) -> EditResult {
+        self.without_footnotes(Self::insert_rule)
+    }
+
+    fn insert_rule(&mut self) -> EditResult {
         if self.selection.is_some() {
             self.delete_selection()?;
         }
@@ -1814,6 +1860,8 @@ impl Editor {
     /// paragraphs here because faithfully regrouping them into standalone
     /// lists/quotes is a larger structural operation (this matches the gap with
     /// Pure's `selection_fragment`, which clones whole root paragraphs).
+    ///
+    /// The footnotes that the selection refers to are at the end.
     pub fn get_selection_document(&self) -> Option<Document> {
         let (a, b) = self.selection.clone()?;
         let (start, end) = if a <= b { (a, b) } else { (b, a) };
@@ -1863,7 +1911,20 @@ impl Editor {
         if paragraphs.is_empty() {
             None
         } else {
-            Some(Document::new().with_paragraphs(paragraphs))
+            let mut references = footnotes::references(&paragraphs);
+            let mut index = 0;
+            let mut document = Document::new().with_paragraphs(paragraphs);
+            while let Some(label) = references.get(index).cloned() {
+                if footnotes::content(&document, &label).is_none()
+                    && let Some(content) = footnotes::content(&self.tdoc, &label)
+                {
+                    let content = content.to_vec();
+                    footnotes::set_content(&mut document, &label, content.clone());
+                    references.extend(footnotes::references(&content));
+                }
+                index += 1;
+            }
+            Some(document)
         }
     }
 
@@ -3497,6 +3558,10 @@ impl Editor {
     /// spans several sibling blocks moves them together, keeping them selected. Returns whether
     /// the tree changed.
     fn move_current_block(&mut self, up: bool) -> Result<bool, EditError> {
+        self.without_footnotes(|editor| editor.move_block_or_selection(up))
+    }
+
+    fn move_block_or_selection(&mut self, up: bool) -> Result<bool, EditError> {
         if self.selection.is_some()
             && let Some(changed) = self.move_selected_blocks(up)
         {
@@ -3689,7 +3754,22 @@ impl Editor {
     /// Insert a document fragment (e.g. from the clipboard) at the cursor. Splits the
     /// current top-level paragraph and splices the fragment's paragraphs between the
     /// halves. TODO(phase3): splice within lists/quotes (currently only at top level).
+    /// Its footnotes become those of the document. See [`Self::adopt_footnotes`].
     pub fn insert_document(&mut self, document: &Document) -> EditResult {
+        let mut document = document.clone();
+        self.adopt_footnotes(&mut document);
+        self.without_footnotes(|editor| editor.insert_text_of(&document))
+    }
+
+    /// Move the footnotes of a fragment that is about to be inserted to the end of this
+    /// document. If there is another one with the same label, the one of the fragment gets
+    /// a new label.
+    pub fn adopt_footnotes(&mut self, fragment: &mut Document) {
+        footnotes::adopt(&mut self.tdoc, fragment);
+    }
+
+    /// Insert a document without any footnotes.
+    fn insert_text_of(&mut self, document: &Document) -> EditResult {
         if document.paragraphs.is_empty() {
             return Ok(());
         }

@@ -122,7 +122,7 @@ fn units_can_be_styled_and_linked() {
     editor.select_all();
     editor.toggle_bold().unwrap();
     assert_eq!(save(&editor), "**a ![b c](d)**\n");
-    assert_eq!(editor.cursor_inline_labels(), ["Bold", "Image"]);
+    assert_eq!(editor.cursor_inline_labels(), ["Bold"]);
     editor.wrap_selection_in_link("e").unwrap();
     assert_eq!(save(&editor), "[**a ![b c](d)**](e)\n");
 

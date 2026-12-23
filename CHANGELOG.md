@@ -37,12 +37,17 @@ While pre-1.0, the minor version is bumped for breaking changes.
   `Editor::cursor_alert()`. Both parts of a split alert keep its kind.
   `Theme::alert_colors` gives alerts a bar with a color for each kind, and a title that is
   not part of the text. (#29)
+- Footnotes: `Paragraph::Footnote` is kept at the end of the document, out of reach of the
+  caret, and references to footnotes are units like raw markup, shown as `[^]`. With
+  `Theme::footnote_color` set, the footnotes are shown below the text, and references are
+  their superscript numbers. The `footnotes` module reads and changes them. Copied text takes its footnotes along, and
+  `Editor::adopt_footnotes()` does so for a frontend that inserts text on its own. (#29)
 - `tree_edit::para_at()` returns the paragraph at a path. (#29)
 
 ### Changed
 
-- **Breaking:** `Theme` gained the field `alert_colors`, and `BlockType` the variant
-  `Alert`. (#29)
+- **Breaking:** `Theme` gained the fields `alert_colors` and `footnote_color`, and
+  `BlockType` the variant `Alert`. (#29)
 - Tables behave like a paragraph with a single character: Delete removes the table the
   caret is on, and Backspace the one right above. Backspace on a table deletes the last
   character above it, or the paragraph there if it is empty. The caret is drawn at the

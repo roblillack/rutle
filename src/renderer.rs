@@ -6,6 +6,7 @@
 // and hit-testing. Completely decoupled from markdown syntax.
 
 use super::editor::*;
+use super::footnotes;
 use super::reveal::{RevealReconciler, RevealStyle, item_reveal_styles, reveal_styles};
 use super::structured_document::*;
 use super::tree_edit;
@@ -17,6 +18,7 @@ use crate::render_context::FontType;
 use crate::render_context::RenderContext;
 use crate::render_context::{RevealTag, RevealTagKind};
 use crate::theme::{FontSettings, Theme};
+use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -145,6 +147,15 @@ struct AlertTitle {
     text: String,
 }
 
+/// The footnotes below the text, relative to the content. As they are drawn by a renderer
+/// of their own, neither the caret nor the mouse can get there.
+struct FootnoteArea {
+    /// The line between the text and the footnotes.
+    separator_y: i32,
+    y: i32,
+    renderer: Box<Renderer>,
+}
+
 /// Finalize the current visual line: record its char range and wrap flag, then
 /// move it into `lines`. Shared by the wrapping engine and `push_token_wrapped`.
 fn push_line(
@@ -252,6 +263,7 @@ fn run_from_style(
         char_range,
         table_cell: None,
         inline_index: Some(inline_index),
+        replaced: false,
         checklist: None,
         reveal_tag: None,
     }
@@ -681,6 +693,7 @@ fn layout_styled_text(
             char_range: (char_base, char_base + space_end),
             table_cell: None,
             inline_index: Some(inline_index),
+            replaced: false,
             checklist: None,
             reveal_tag: None,
         });
@@ -802,6 +815,7 @@ fn push_reveal_tag(
         char_range: (char_offset, char_offset),
         table_cell: None,
         inline_index: None,
+        replaced: false,
         checklist: None,
         reveal_tag: Some(match shape {
             Some(kind) => RevealTagRun::Shape { kind, baseline },
@@ -1017,6 +1031,9 @@ struct VisualRun {
     table_cell: Option<(usize, usize)>,
     /// Inline content index (for link detection)
     inline_index: Option<usize>,
+    /// Whether the text is shown instead of the one in the block, which can have another
+    /// length. Offsets can only be mapped to the start or the end then.
+    replaced: bool,
     /// Checklist rendering info (if this run is a checklist marker)
     checklist: Option<ChecklistVisual>,
     /// Set for a reveal-codes tag run: a zero-document-width decoration the
@@ -1032,6 +1049,26 @@ struct VisualRun {
     underline: bool,
     strikethrough: bool,
     // Highlight not necessary, as we'll have a non-None background_color for that
+}
+
+impl VisualRun {
+    /// The part of the text that shows the `range` of the block's text, relative to the
+    /// start of the run.
+    fn shown(&self, range: Range<usize>) -> Range<usize> {
+        let len = self.text.len();
+        if self.replaced {
+            return if range.is_empty() { 0..0 } else { 0..len };
+        }
+        range.start.min(len)..range.end.min(len)
+    }
+}
+
+const SUPERSCRIPTS: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
+
+fn superscript(number: usize) -> String {
+    let digits = number.to_string();
+    let digits = digits.bytes().map(|digit| digit - b'0');
+    digits.map(|digit| SUPERSCRIPTS[digit as usize]).collect()
 }
 
 #[derive(Clone, Copy)]
@@ -1082,6 +1119,12 @@ pub struct Renderer {
     layout_leaf_alerts: Vec<Vec<AlertBar>>,
     alert_titles: Vec<AlertTitle>,
     quote_markers: Vec<QuoteMarker>,
+    // The footnotes below the text, if they are shown.
+    footnotes: Option<FootnoteArea>,
+    // Their numbers there by key, which are what references to them look like.
+    footnote_numbers: HashMap<String, usize>,
+    // Whether this shows the footnotes of another renderer.
+    is_footnotes: bool,
     // The edit revision `layout_leaves`/`layout_blocks` were projected at. The
     // projection depends on the document alone, so a layout for another width
     // or theme reuses it as long as the document hasn't been handed out for
@@ -1149,6 +1192,9 @@ impl Renderer {
             layout_leaf_bars: Vec::new(),
             layout_leaf_alerts: Vec::new(),
             alert_titles: Vec::new(),
+            footnotes: None,
+            footnote_numbers: HashMap::new(),
+            is_footnotes: false,
             quote_markers: Vec::new(),
             layout_valid: false,
             edit_revision: 0,
@@ -1269,6 +1315,12 @@ impl Renderer {
 
             // Clamp to content height
             let max_scroll = (self.content_height() - self.h).max(0);
+
+            // There is no other way to get to the footnotes with the keyboard, so show as
+            // many as fit in half of the viewport below the last line.
+            if self.footnotes.is_some() && line.is_some_and(|l| l + 1 == self.layout_lines.len()) {
+                new_scroll = new_scroll.max(max_scroll.min(cy - self.h / 2));
+            }
             if new_scroll > max_scroll {
                 new_scroll = max_scroll;
             }
@@ -1279,6 +1331,10 @@ impl Renderer {
 
     /// Get content height
     pub fn content_height(&self) -> i32 {
+        if let Some(footnotes) = &self.footnotes {
+            let height = footnotes.renderer.content_height();
+            return footnotes.y + height + self.theme.padding_vertical;
+        }
         if let Some(last_line) = self.layout_lines.last() {
             last_line.y + last_line.height + self.theme.padding_vertical
         } else {
@@ -1389,6 +1445,20 @@ impl Renderer {
             self.measurements_valid = true;
         }
 
+        // The renderer of the footnotes itself is given these.
+        if self.theme.footnote_color.is_some() {
+            let footnotes = footnotes::in_order(self.editor.document());
+            let labels = footnotes.into_iter().filter_map(Paragraph::footnote_label);
+            self.footnote_numbers.clear();
+            for (label, number) in labels.zip(1..) {
+                // References are to the first footnote with their label.
+                let numbers = &mut self.footnote_numbers;
+                numbers.entry(footnotes::key(label)).or_insert(number);
+            }
+        } else if !self.is_footnotes {
+            self.footnote_numbers.clear();
+        }
+
         // Precompute the quote-bar columns for every leaf; `draw()` only reads them.
         let mut leaf_bars = Vec::with_capacity(blocks.len());
         for block_idx in 0..blocks.len() {
@@ -1466,7 +1536,78 @@ impl Renderer {
         self.projected_revision = Some(self.edit_revision);
         self.layout_leaf_bars = leaf_bars;
         self.layout_leaf_alerts = leaf_alerts;
+        self.layout_footnotes(current_y.max(self.bottom_of_text()), ctx);
         self.layout_valid = true;
+    }
+
+    /// Where the text ends, including what is drawn below its last line.
+    fn bottom_of_text(&self) -> i32 {
+        let last = self.layout_lines.last();
+        last.map_or(0, |line| self.bottom_of_block(line))
+    }
+
+    fn layout_footnotes(&mut self, bottom_of_text: i32, ctx: &mut dyn RenderContext) {
+        self.footnotes = None;
+        let Some(color) = self.theme.footnote_color else {
+            return;
+        };
+        let entries: Vec<Vec<Paragraph>> = footnotes::in_order(self.editor.document())
+            .into_iter()
+            .map(|footnote| match footnote.children() {
+                [] => vec![Paragraph::new_text()],
+                children => children.to_vec(),
+            })
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        let list = Paragraph::new_ordered_list().with_entries(entries);
+        let mut theme = self.theme.clone();
+        theme.footnote_color = None;
+        theme.padding_vertical = 0;
+        theme.plain_text.font_color = color;
+        theme.quote_text.font_color = color;
+        let mut renderer = Renderer::new(self.x, self.y, self.w, self.h);
+        renderer.set_theme(theme);
+        renderer.set_cursor_visible(false);
+        renderer.is_footnotes = true;
+        renderer.footnote_numbers = self.footnote_numbers.clone();
+        let editor = renderer.editor_mut();
+        editor.set_document(tdoc::Document::new().with_paragraphs(vec![list]));
+        renderer.layout(ctx);
+        let separator_y = bottom_of_text + self.theme.line_height;
+        self.footnotes = Some(FootnoteArea {
+            separator_y,
+            y: separator_y + self.theme.line_height,
+            renderer: Box::new(renderer),
+        });
+    }
+
+    fn draw_footnotes(&mut self, ctx: &mut dyn RenderContext) {
+        let Some(footnotes) = &mut self.footnotes else {
+            return;
+        };
+        let f = footnotes.renderer.theme.plain_text;
+        let line_height = self.theme.line_height;
+        let top = footnotes.separator_y - self.scroll_offset;
+        if top + line_height > 0 && top < self.h {
+            const LINE: &str = "──────────";
+            let x = self.x + self.theme.padding_horizontal;
+            ctx.set_color(f.font_color);
+            if self.theme.horizontal_rule_as_text {
+                ctx.set_font(f.font_type, FontStyle::Regular, f.font_size);
+                ctx.draw_text(LINE, x, self.y + top + f.font_size as i32);
+            } else {
+                let width = (self.w - 2 * self.theme.padding_horizontal).max(0) / 4;
+                let thickness = self.theme.horizontal_rule_thickness.max(1);
+                let y = self.y + top + (line_height - thickness).max(0) / 2;
+                ctx.draw_rect_filled(x, y, width, thickness);
+            }
+        }
+        let renderer = &mut footnotes.renderer;
+        renderer.resize(self.x, self.y, self.w, self.h);
+        renderer.scroll_offset = self.scroll_offset - footnotes.y;
+        renderer.draw_content(ctx);
     }
 
     /// The alerts around a leaf, outermost first. Empty if they look like quotes.
@@ -1578,6 +1719,11 @@ impl Renderer {
                 return offset;
             }
             if x >= run.x && x < run_end_x {
+                if run.replaced {
+                    let is_first_half = x - run.x < (run.width + 1) / 2;
+                    let (start, end) = run.char_range;
+                    return if is_first_half { start } else { end };
+                }
                 // Within this run: walk characters and measure
                 let (font, fstyle, size) = (run.font_type, run.font_style, run.font_size);
                 let mut last_offset = run.char_range.0;
@@ -1661,6 +1807,9 @@ impl Renderer {
             .rev()
             .find(|run| run.char_range.0 < run.char_range.1)
             .and_then(|run| {
+                if run.replaced {
+                    return Some(run.char_range.0);
+                }
                 let (last, _) = run.text.grapheme_indices(true).next_back()?;
                 Some(run.char_range.0 + last)
             })
@@ -2362,6 +2511,7 @@ impl Renderer {
                         char_range: (char_start, char_end),
                         table_cell: None,
                         inline_index: None,
+                        replaced: false,
                         checklist: None,
                         reveal_tag: None,
                     }];
@@ -2525,6 +2675,7 @@ impl Renderer {
                         char_range: (0, 0),
                         table_cell: None,
                         inline_index: None,
+                        replaced: false,
                         checklist: None,
                         reveal_tag: None,
                     };
@@ -2771,7 +2922,7 @@ impl Renderer {
                 } else {
                     plain.font_style
                 };
-                let text = cell.to_plain_text().replace('\n', " ");
+                let text = self.shown_cell_text(&cell.content).replace('\n', " ");
                 let w = ctx.text_width(&text, plain.font_type, style, plain.font_size) as i32;
                 natural[col] = natural[col].max(w);
             }
@@ -3046,6 +3197,95 @@ impl Renderer {
         }
     }
 
+    /// The number of the footnote that `run` refers to, if it is shown below the text.
+    fn footnote_number(&self, run: &TextRun) -> Option<usize> {
+        let span = run.raw.as_ref()?;
+        let label = footnotes::reference(span)?;
+        self.footnote_numbers.get(&footnotes::key(label)).copied()
+    }
+
+    /// Place the number of a footnote, right behind the word in front of it.
+    #[allow(clippy::too_many_arguments)]
+    fn push_footnote_number(
+        &self,
+        ctx: &mut dyn RenderContext,
+        lines: &mut Vec<Vec<VisualRun>>,
+        line_ranges: &mut Vec<(usize, usize)>,
+        line_wraps: &mut Vec<bool>,
+        current_line: &mut Vec<VisualRun>,
+        current_x: &mut i32,
+        current_y: &mut i32,
+        start_x: i32,
+        width: i32,
+        line_height: i32,
+        number: usize,
+        char_range: (usize, usize),
+        inline_index: usize,
+        block_idx: usize,
+        style: ResolvedRunStyle,
+    ) {
+        let mut text = superscript(number);
+        // Two superscript numbers in a row would look like a single one.
+        let mut previous = current_line.iter().rev().filter(|run| !run.text.is_empty());
+        if previous
+            .next()
+            .is_some_and(|run| run.text.ends_with(SUPERSCRIPTS))
+        {
+            text.insert(0, ',');
+        }
+        let (font, fstyle, size) = (style.font_type, style.font_style, style.font_size);
+        let text_width = ctx.text_width(&text, font, fstyle, size) as i32;
+        wrap_to_fit(
+            lines,
+            line_ranges,
+            line_wraps,
+            current_line,
+            current_x,
+            current_y,
+            start_x,
+            width,
+            line_height,
+            char_range.0,
+            text_width,
+        );
+        let text = text.into();
+        let mut run = run_from_style(
+            text,
+            *current_x,
+            text_width,
+            char_range,
+            inline_index,
+            block_idx,
+            style,
+        );
+        run.replaced = true;
+        current_line.push(run);
+        *current_x += text_width;
+    }
+
+    /// The text of a table cell the way it is shown.
+    fn shown_cell_text(&self, content: &[InlineContent]) -> String {
+        let mut text = String::new();
+        for item in content {
+            match item {
+                InlineContent::Text(run) => match self.footnote_number(run) {
+                    Some(number) => {
+                        if text.ends_with(SUPERSCRIPTS) {
+                            text.push(',');
+                        }
+                        text.push_str(&superscript(number));
+                    }
+                    None => text.push_str(&run.text),
+                },
+                InlineContent::Link { content, .. } if self.theme.link_uses_content_style => {
+                    text.push_str(&self.shown_cell_text(content));
+                }
+                _ => text.push_str(&item.to_plain_text()),
+            }
+        }
+        text
+    }
+
     /// The color of the raw unit that stands for the given span.
     fn raw_unit_color(&self, span: &tdoc::Span) -> u32 {
         match span.style {
@@ -3170,6 +3410,27 @@ impl Renderer {
                         style.font_color = self.raw_unit_color(span);
                         texts = run.text.split('\n').collect();
                     }
+                    if let Some(number) = self.footnote_number(run) {
+                        self.push_footnote_number(
+                            ctx,
+                            &mut lines,
+                            &mut line_ranges,
+                            &mut line_wraps,
+                            &mut current_line,
+                            &mut current_x,
+                            &mut current_y,
+                            start_x,
+                            width,
+                            line_height,
+                            number,
+                            (char_offset, char_offset + run.text.len()),
+                            inline_idx,
+                            block_idx,
+                            style,
+                        );
+                        char_offset += run.text.len();
+                        continue;
+                    }
                     let mut line_offset = char_offset;
                     for (line_idx, text) in texts.into_iter().enumerate() {
                         if line_idx > 0 {
@@ -3268,6 +3529,29 @@ impl Renderer {
                                     &closes,
                                     &opens,
                                 );
+                            }
+                            if let InlineContent::Text(run) = inner
+                                && let Some(number) = self.footnote_number(run)
+                            {
+                                self.push_footnote_number(
+                                    ctx,
+                                    &mut lines,
+                                    &mut line_ranges,
+                                    &mut line_wraps,
+                                    &mut current_line,
+                                    &mut current_x,
+                                    &mut current_y,
+                                    start_x,
+                                    width,
+                                    line_height,
+                                    number,
+                                    (char_offset, char_offset + inner_text.len()),
+                                    inline_idx,
+                                    block_idx,
+                                    style,
+                                );
+                                char_offset += inner_text.len();
+                                continue;
                             }
                             let measured = cache.measured(
                                 ctx,
@@ -3799,7 +4083,12 @@ impl Renderer {
 
         // Set up clipping
         ctx.push_clip(self.x, self.y, self.w, self.h);
+        self.draw_content(ctx);
+        self.draw_footnotes(ctx);
+        ctx.pop_clip();
+    }
 
+    fn draw_content(&mut self, ctx: &mut dyn RenderContext) {
         // Draw visible lines
         let viewport_top = self.scroll_offset;
         let viewport_bottom = self.scroll_offset + self.h;
@@ -3947,18 +4236,9 @@ impl Renderer {
                     && sel_end > sel_start
                 {
                     // Measure the text before and within selection
-                    let text_before = if sel_start < run.text.len() {
-                        &run.text[..sel_start]
-                    } else {
-                        &run.text
-                    };
-                    let text_selected = if sel_end <= run.text.len() {
-                        &run.text[sel_start..sel_end]
-                    } else if sel_start < run.text.len() {
-                        &run.text[sel_start..]
-                    } else {
-                        ""
-                    };
+                    let selected = run.shown(sel_start..sel_end);
+                    let text_before = &run.text[..selected.start];
+                    let text_selected = &run.text[selected];
 
                     let before_width =
                         ctx.text_width(text_before, run.font_type, run.font_style, run.font_size)
@@ -4034,8 +4314,6 @@ impl Renderer {
                 ctx.draw_caret(screen_x, screen_y, ch, lean);
             }
         }
-
-        ctx.pop_clip();
     }
 
     /// The cursor's on-screen position in widget coordinates, scroll-adjusted:
@@ -4189,11 +4467,7 @@ impl Renderer {
                     let (font, fstyle, size) = (run.font_type, run.font_style, run.font_size);
 
                     // Measure the text up to the cursor position
-                    let text_before_cursor = if offset_in_run < run.text.len() {
-                        &run.text[..offset_in_run]
-                    } else {
-                        &run.text
-                    };
+                    let text_before_cursor = &run.text[run.shown(0..offset_in_run)];
 
                     let width_before =
                         ctx.text_width(text_before_cursor, font, fstyle, size) as i32;
@@ -4677,9 +4951,11 @@ impl Renderer {
                 if start >= end {
                     return None;
                 }
-                let range = start - run_start..end - run_start;
+                let range = run.shown(start - run_start..end - run_start);
                 // Outdated matches might be anywhere.
-                run.text.get(range.clone())?;
+                run.text
+                    .get(range.clone())
+                    .filter(|text| !text.is_empty())?;
                 Some((range, self.search_current_index == Some(idx)))
             })
             .collect();
@@ -5358,6 +5634,115 @@ The end.
         display.set_scroll(300);
         display.ensure_cursor_visible(&mut TestRenderContext::new_with_focus());
         assert!(display.scroll_offset() <= display.alert_titles[0].y);
+    }
+
+    #[test]
+    fn footnotes_are_shown_below_the_text() {
+        let md = "a[^2] b[^1]\n\n[^1]: One\n\n    - x\n[^2]: Two[^3]\n[^3]: Three\n[^4]: Four\n";
+        let hidden = alerts(md, Theme::default(), 100);
+        let theme = Theme {
+            footnote_color: Some(7),
+            ..Theme::default()
+        };
+        let mut display = alerts(md, theme, 100);
+        let area = display.footnotes.as_ref().unwrap();
+        let shown: Vec<_> = area
+            .renderer
+            .layout_blocks
+            .iter()
+            .map(Block::to_plain_text)
+            .collect();
+        assert_eq!(shown, ["Two[^]", "One", "x", "Three", "Four"]);
+        let runs = &area.renderer.layout_lines[0].runs;
+        assert_eq!(&*runs.last().unwrap().text, "³");
+        let run = &area.renderer.layout_lines[0].runs[1];
+        assert_eq!((&*run.text, run.font_color), ("Two", 7));
+        assert!(area.y > hidden.content_height() - Theme::default().padding_vertical);
+        assert!(display.content_height() > area.y);
+
+        // The caret and the mouse stay in the text.
+        let (y, height) = (area.y, display.content_height());
+        assert_eq!(display.layout_lines.len(), hidden.layout_lines.len());
+        assert_eq!(display.xy_to_position(30, y + 5).path, TreePath::root(0));
+        let mut ctx = TestRenderContext::new_with_focus();
+        display.move_cursor_visual_down(false, &mut ctx);
+        assert_eq!(display.editor().cursor().path, TreePath::root(0));
+
+        // They come into view with the last line.
+        assert!(height > 100);
+        display.ensure_cursor_visible(&mut ctx);
+        let scroll = display.scroll_offset();
+        let (cursor_y, _) = display.cursor_content_y(&mut ctx).unwrap();
+        assert!(cursor_y >= scroll);
+
+        display.editor_mut().set_document(tdoc::Document::new());
+        display.draw(&mut ctx);
+        assert!(display.footnotes.is_none());
+    }
+
+    #[test]
+    fn references_are_the_numbers_of_their_footnotes() {
+        // The fourth number takes as many bytes as the text it replaces.
+        let labels = 1..=12;
+        let mut md: String = labels.clone().map(|i| format!("a[^{i}] ")).collect();
+        md += "b[^1][^12]\n\n| c[^2] |\n|---|\n\n";
+        md.extend(labels.map(|i| format!("[^{i}]: Text\n")));
+        let theme = Theme {
+            footnote_color: Some(7),
+            ..Theme::default()
+        };
+        for width in [600, 100, 30, 1] {
+            let mut display = alerts(&md, Theme::default(), 400);
+            let hidden: String = display.layout_lines[0]
+                .runs
+                .iter()
+                .map(|run| &*run.text)
+                .collect();
+            assert!(hidden.starts_with("a[^] a[^]"));
+            display.set_theme(theme.clone());
+            display.resize(0, 0, width, 400);
+            let mut ctx = TestRenderContext::new_with_focus();
+            display.layout(&mut ctx);
+            let runs = || display.layout_lines.iter().flat_map(|line| &line.runs);
+            let numbers: Vec<_> = runs().filter(|run| run.replaced).collect();
+            let texts: Vec<_> = numbers.iter().map(|run| &*run.text).collect();
+            let expected = [
+                "¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹", "¹⁰", "¹¹", "¹²",
+            ];
+            assert_eq!(texts[..12], expected);
+            assert_eq!(texts[12..], ["¹", ",¹²", "²"]);
+
+            // The caret is in front of a reference or behind it.
+            let length = display.layout_blocks[0].text_len();
+            for number in &numbers[..14] {
+                let (start, end) = number.char_range;
+                assert_eq!(end - start, 3);
+                for offset in start..=end {
+                    let shown = number.shown(0..offset - start).end;
+                    assert_eq!(
+                        shown,
+                        if offset == start {
+                            0
+                        } else {
+                            number.text.len()
+                        }
+                    );
+                }
+                assert_eq!(number.shown(1..2), 0..number.text.len());
+            }
+
+            // Moving, selecting, and searching work everywhere.
+            display.search("^]");
+            for offset in 0..=length {
+                let editor = display.editor_mut();
+                editor.set_cursor(DocumentPosition::new(0, offset));
+                let start = DocumentPosition::new(0, 0);
+                editor.set_selection(start, DocumentPosition::new(0, offset));
+                display.draw(&mut ctx);
+                display.move_cursor_visual_down(true, &mut ctx);
+                display.move_cursor_visual_up(false, &mut ctx);
+            }
+        }
     }
 
     #[test]

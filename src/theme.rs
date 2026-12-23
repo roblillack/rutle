@@ -9,6 +9,7 @@ pub struct FontSettings {
     pub background_color: Option<u32>,
 }
 
+#[derive(Clone)]
 pub struct Theme {
     pub background_color: u32,
     pub selection_color: u32,
@@ -21,6 +22,10 @@ pub struct Theme {
     /// cautions, in this order. All others look like notes. With these set, alerts have
     /// a title that the caret can't get to. `None`, the default, draws them as quotes.
     pub alert_colors: Option<[u32; 5]>,
+
+    /// Color of the footnotes below the text. The caret can't get there. References to
+    /// them are shown as their numbers. `None`, the default, does not show the footnotes.
+    pub footnote_color: Option<u32>,
 
     pub table_border_color: u32,
     pub table_header_background: u32,
@@ -232,6 +237,7 @@ impl Default for Theme {
             quote_bar_color: 0xCCCCCCFF,  // Light gray quote bar
             quote_bar_width: 4,           // Width of the quote bar
             alert_colors: None,
+            footnote_color: None,
             table_border_color: 0xBBBBBBFF, // Gray table grid lines
             table_header_background: 0xEEEEE5FF, // Subtle header row fill
             horizontal_rule_color: 0xCCCCCCFF, // Light gray thematic break
