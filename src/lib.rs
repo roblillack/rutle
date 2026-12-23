@@ -31,6 +31,7 @@ pub mod renderer;
 pub mod reveal;
 pub mod structured_document;
 pub mod theme;
+pub mod tree_blocks;
 pub mod tree_edit;
 pub mod tree_path;
 pub mod tree_walk;
@@ -49,4 +50,5 @@ pub use structured_document::{
     Block, BlockType, InlineContent, Link, TableCell, TableRow, TextRun, TextStyle,
 };
 pub use theme::{FontSettings, Theme};
+pub use tree_blocks::BlockRange;
 pub use tree_path::{DocumentPosition, PathSegment, TreePath};
