@@ -91,6 +91,24 @@ pub fn enumerate_leaves(doc: &Document) -> Vec<LeafInfo> {
     out
 }
 
+/// The leaf at `path`, looking only at the top-level paragraph it is in.
+pub fn leaf_at(doc: &Document, path: &TreePath) -> Option<LeafInfo> {
+    let PathSegment::Paragraph(i) = path.0.first()? else {
+        return None;
+    };
+    let mut out = Vec::new();
+    walk_para(
+        doc.paragraphs.get(*i)?,
+        TreePath::root(*i),
+        0,
+        0,
+        0,
+        None,
+        &mut out,
+    );
+    out.into_iter().find(|leaf| &leaf.path == path)
+}
+
 /// Just the leaf paths, in document order.
 pub fn leaf_paths(doc: &Document) -> Vec<TreePath> {
     enumerate_leaves(doc).into_iter().map(|l| l.path).collect()
@@ -838,10 +856,10 @@ pub fn leaf_text_len(doc: &Document, path: &TreePath) -> usize {
 /// Resolve a (possibly stale) path to a valid leaf path, snapping to the nearest
 /// existing leaf in document order. Returns `None` only for an empty document.
 fn nearest_leaf_path(doc: &Document, path: &TreePath) -> Option<TreePath> {
-    let paths = leaf_paths(doc);
-    if paths.iter().any(|p| p == path) {
+    if leaf_at(doc, path).is_some() {
         return Some(path.clone());
     }
+    let paths = leaf_paths(doc);
     // Snap to the last leaf whose path is <= the target, else the first leaf.
     paths
         .iter()

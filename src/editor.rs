@@ -619,10 +619,8 @@ impl Editor {
 
     /// The presentation block type at a path (`Paragraph` when the path is invalid).
     fn block_type_at(&self, path: &TreePath) -> BlockType {
-        self.leaves()
-            .iter()
-            .find(|l| &l.path == path)
-            .map(|info| tree_walk::leaf_block_type(&self.tdoc, info))
+        tree_walk::leaf_at(&self.tdoc, path)
+            .map(|info| tree_walk::leaf_block_type(&self.tdoc, &info))
             .unwrap_or(BlockType::Paragraph)
     }
 
