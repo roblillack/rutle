@@ -45,9 +45,14 @@ While pre-1.0, the minor version is bumped for breaking changes.
 - `tree_edit::para_at()` returns the paragraph at a path. (#29)
 - The cells of tables are aligned left, centered, or right, as specified in Markdown
   documents. (#30)
+- `Renderer::cursor_mut()` moves the cursor and changes the selection without discarding
+  the layout, as `Renderer::editor_mut()` does. (#31)
+- `tree_walk::leaf_at()` returns the leaf at a path without walking the entire document.
+  (#31)
 
 ### Changed
 
+- Moving the cursor and drawing are much faster in long documents. (#31)
 - **Breaking:** `TableCell` gained the field `alignment`. (#30)
 - **Breaking:** `Theme` gained the fields `alert_colors` and `footnote_color`, and
   `BlockType` the variant `Alert`. (#29)

@@ -1204,6 +1204,100 @@ pub struct Renderer {
     theme: Theme,
 }
 
+/// Moves the cursor and changes the selection of an [`Editor`], but can't change its
+/// document. Everything else about the editor can be read. See [`Renderer::cursor_mut`].
+pub struct CursorMut<'a>(&'a mut Editor);
+
+impl std::ops::Deref for CursorMut<'_> {
+    type Target = Editor;
+
+    fn deref(&self) -> &Editor {
+        self.0
+    }
+}
+
+impl CursorMut<'_> {
+    /// See [`Editor::move_cursor_left`].
+    pub fn move_cursor_left(&mut self) {
+        self.0.move_cursor_left();
+    }
+
+    /// See [`Editor::move_cursor_right`].
+    pub fn move_cursor_right(&mut self) {
+        self.0.move_cursor_right();
+    }
+
+    /// See [`Editor::move_word_left`].
+    pub fn move_word_left(&mut self) {
+        self.0.move_word_left();
+    }
+
+    /// See [`Editor::move_word_right`].
+    pub fn move_word_right(&mut self) {
+        self.0.move_word_right();
+    }
+
+    /// See [`Editor::move_cursor_left_extend`].
+    pub fn move_cursor_left_extend(&mut self) {
+        self.0.move_cursor_left_extend();
+    }
+
+    /// See [`Editor::move_cursor_right_extend`].
+    pub fn move_cursor_right_extend(&mut self) {
+        self.0.move_cursor_right_extend();
+    }
+
+    /// See [`Editor::move_word_left_extend`].
+    pub fn move_word_left_extend(&mut self) {
+        self.0.move_word_left_extend();
+    }
+
+    /// See [`Editor::move_word_right_extend`].
+    pub fn move_word_right_extend(&mut self) {
+        self.0.move_word_right_extend();
+    }
+
+    /// See [`Editor::clear_selection`].
+    pub fn clear_selection(&mut self) {
+        self.0.clear_selection();
+    }
+
+    /// See [`Editor::select_all`].
+    pub fn select_all(&mut self) {
+        self.0.select_all();
+    }
+
+    /// See [`Editor::set_cursor`].
+    pub fn set_cursor(&mut self, pos: DocumentPosition) {
+        self.0.set_cursor(pos);
+    }
+
+    /// See [`Editor::extend_selection_to`].
+    pub fn extend_selection_to(&mut self, pos: DocumentPosition) {
+        self.0.extend_selection_to(pos);
+    }
+
+    /// See [`Editor::select_word_at`].
+    pub fn select_word_at(&mut self, pos: DocumentPosition) {
+        self.0.select_word_at(pos);
+    }
+
+    /// See [`Editor::select_line_at`].
+    pub fn select_line_at(&mut self, pos: DocumentPosition) {
+        self.0.select_line_at(pos);
+    }
+
+    /// See [`Editor::set_cursor_with_affinity`].
+    pub fn set_cursor_with_affinity(&mut self, pos: DocumentPosition, affinity: Affinity) {
+        self.0.set_cursor_with_affinity(pos, affinity);
+    }
+
+    /// See [`Editor::set_selection`].
+    pub fn set_selection(&mut self, start: DocumentPosition, end: DocumentPosition) {
+        self.0.set_selection(start, end);
+    }
+}
+
 impl Renderer {
     pub fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
         Renderer {
@@ -1282,6 +1376,13 @@ impl Renderer {
         self.layout_valid = false;
         self.edit_revision += 1;
         &mut self.editor
+    }
+
+    /// Move the cursor or change the selection. Unlike [`editor_mut`](Self::editor_mut),
+    /// this keeps the layout, which doesn't depend on either, so it is much faster in
+    /// long documents.
+    pub fn cursor_mut(&mut self) -> CursorMut<'_> {
+        CursorMut(&mut self.editor)
     }
 
     /// A monotonic counter that increments on every [`editor_mut`](Self::editor_mut)
@@ -1726,8 +1827,8 @@ impl Renderer {
     /// The frame index of the leaf at `path`, if present in the current layout frame.
     fn index_for_path(&self, path: &TreePath) -> Option<usize> {
         self.layout_leaves
-            .iter()
-            .position(|info| &info.path == path)
+            .binary_search_by(|info| info.path.cmp(path))
+            .ok()
     }
 
     /// Build a position from a frame leaf index and a byte offset.
@@ -1785,9 +1886,9 @@ impl Renderer {
             return true;
         }
         let block_idx = self.layout_lines[line_index].block_index;
-        !self.layout_lines[line_index + 1..]
-            .iter()
-            .any(|line| line.block_index == block_idx)
+        self.layout_lines
+            .get(line_index + 1)
+            .is_none_or(|line| line.block_index != block_idx)
     }
 
     fn offset_belongs_to_line(&self, line_index: usize, offset: usize) -> bool {
@@ -1873,11 +1974,21 @@ impl Renderer {
         }
     }
 
+    /// The visual lines of a block, with their indices.
+    fn lines_of_block(&self, block: usize) -> impl Iterator<Item = (usize, &LayoutLine)> {
+        let first = self.layout_lines.partition_point(|l| l.block_index < block);
+        self.layout_lines[first..]
+            .iter()
+            .enumerate()
+            .take_while(move |(_, l)| l.block_index == block)
+            .map(move |(i, l)| (first + i, l))
+    }
+
     /// Get the character offset within the visual line for a given position.
     fn visual_line_offset(&self, pos: DocumentPosition) -> Option<usize> {
         let target = self.index_for_path(&pos.path)?;
-        for (i, line) in self.layout_lines.iter().enumerate() {
-            if line.block_index == target && self.offset_belongs_to_line(i, pos.offset) {
+        for (i, line) in self.lines_of_block(target) {
+            if self.offset_belongs_to_line(i, pos.offset) {
                 return Some(pos.offset - line.char_start);
             }
         }
@@ -1939,25 +2050,23 @@ impl Renderer {
     fn line_index_for_pos(&self, path: &TreePath, offset: usize) -> Option<usize> {
         let cidx = self.index_for_path(path)?;
         // First, look for a line in the same block whose char range contains the offset
-        for (i, line) in self.layout_lines.iter().enumerate() {
-            if line.block_index == cidx && self.offset_belongs_to_line(i, offset) {
+        for (i, _) in self.lines_of_block(cidx) {
+            if self.offset_belongs_to_line(i, offset) {
                 return Some(i);
             }
         }
         // Fallback: closest line in the same block by char range proximity
         let mut candidate: Option<(usize, usize)> = None; // (index, distance)
-        for (i, line) in self.layout_lines.iter().enumerate() {
-            if line.block_index == cidx {
-                let dist = if offset < line.char_start {
-                    line.char_start - offset
-                } else {
-                    offset.saturating_sub(line.char_end)
-                };
-                candidate = match candidate {
-                    Some((_, best_dist)) if best_dist <= dist => candidate,
-                    _ => Some((i, dist)),
-                };
-            }
+        for (i, line) in self.lines_of_block(cidx) {
+            let dist = if offset < line.char_start {
+                line.char_start - offset
+            } else {
+                offset.saturating_sub(line.char_end)
+            };
+            candidate = match candidate {
+                Some((_, best_dist)) if best_dist <= dist => candidate,
+                _ => Some((i, dist)),
+            };
         }
         candidate.map(|(i, _)| i)
     }
@@ -3847,6 +3956,9 @@ impl Renderer {
         let mut first_y = 0;
         let mut last_y = 0;
         let flush = |display: &Self, block: usize, ctx: &mut dyn RenderContext, ys: [i32; 2]| {
+            if ys.iter().all(|y| *y < viewport_top || *y > viewport_bottom) {
+                return;
+            }
             let mut content_left = display.theme.padding_horizontal;
             let content_right = display.w - display.theme.padding_horizontal;
             // In an alert, stay on the right of its bar.
@@ -4393,12 +4505,7 @@ impl Renderer {
     /// current.
     pub fn position_content_y(&self, pos: &DocumentPosition) -> Option<(i32, i32)> {
         let block = self.index_for_path(&pos.path)?;
-        let in_block = || {
-            self.layout_lines
-                .iter()
-                .enumerate()
-                .filter(move |(_, line)| line.block_index == block)
-        };
+        let in_block = || self.lines_of_block(block);
         // A position where a line wraps starts the next line: the line holding
         // it, rather than the one it ends, if there is one. Else — the end of
         // the block, an empty line — where the cursor would be.
@@ -5283,6 +5390,78 @@ The end.
         let before = ctx.measured;
         display.layout(&mut ctx);
         assert_eq!(ctx.measured - before, first);
+    }
+
+    #[test]
+    fn moving_the_cursor_keeps_the_layout() {
+        let mut ctx = TestRenderContext::new_with_focus();
+        let mut display = display_at_width(157, &mut ctx);
+        let layout = layout_of(&display);
+        let revision = display.edit_revision();
+
+        let mut cursor = display.cursor_mut();
+        cursor.move_cursor_right();
+        assert_eq!(cursor.cursor(), DocumentPosition::new(0, 1));
+        cursor.move_word_right_extend();
+        assert!(cursor.selection().is_some());
+        cursor.select_all();
+        cursor.set_cursor(DocumentPosition::new(3, 2));
+        assert_eq!(cursor.selection(), None);
+
+        assert!(display.layout_valid);
+        assert_eq!(display.edit_revision(), revision);
+        display.editor_mut();
+        display.layout(&mut ctx);
+        assert_eq!(layout_of(&display), layout);
+    }
+
+    #[test]
+    fn all_leaves_and_their_lines_are_found() {
+        let source = "\
+# Title[^1]
+
+- [ ] task
+    - [x] nested
+- [ ] other
+
+1. one
+
+   more
+
+   > quoted
+   >
+   > - deep
+2. two
+
+> [!NOTE]
+> An alert
+
+| a | b |
+|---|---|
+| c | d |
+
+---
+
+[^1]: A footnote.
+";
+        let document = tdoc::markdown::parse(std::io::Cursor::new(source)).unwrap();
+        let mut display = Renderer::new(0, 0, 157, 300);
+        display.editor_mut().set_document(document);
+        display.layout(&mut TestRenderContext::new_with_focus());
+
+        assert!(display.layout_leaves.len() > 10);
+        for (index, leaf) in display.layout_leaves.iter().enumerate() {
+            assert_eq!(display.index_for_path(&leaf.path), Some(index));
+            let lines = display.layout_lines.iter().enumerate();
+            let expected = lines.filter(|(_, line)| line.block_index == index);
+            let expected: Vec<usize> = expected.map(|(i, _)| i).collect();
+            let found: Vec<usize> = display.lines_of_block(index).map(|(i, _)| i).collect();
+            assert!(!found.is_empty());
+            assert_eq!(found, expected);
+            let found = tree_walk::leaf_at(display.editor().document(), &leaf.path);
+            assert_eq!(format!("{found:?}"), format!("{:?}", Some(leaf)));
+        }
+        assert_eq!(display.index_for_path(&TreePath::root(99)), None);
     }
 
     #[test]
