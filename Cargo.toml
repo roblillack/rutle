@@ -29,8 +29,9 @@ include = [
 tdoc = { version = "0.13.0", default-features = false, features = ["markdown"] }
 unicode-segmentation = "1.10"
 
+# Until there is a release of tdoc after 0.13.1.
 [patch.crates-io]
-tdoc = { path = "../tdoc" }
+tdoc = { git = "https://github.com/roblillack/tdoc", branch = "locked-blocks" }
 
 [dev-dependencies]
 insta = "1.34"
