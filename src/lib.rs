@@ -26,6 +26,7 @@
 pub mod editor;
 pub mod footnotes;
 pub mod inline_convert;
+mod locks;
 pub mod render_context;
 pub mod renderer;
 pub mod reveal;

@@ -10,6 +10,17 @@ While pre-1.0, the minor version is bumped for breaking changes.
 
 ## [Unreleased] - ReleaseDate
 
+### Added
+
+- Locked blocks, as `tdoc::html::parse_with_locked_blocks()` reads them, can only be
+  selected, moved and deleted as a whole. Styles, links and block types don't apply to
+  them, and `Editor::revert_broken_locks()` takes back all other edits that would change
+  one.
+
+### Fixed
+
+- Pasting next to a block of raw markup starts a new paragraph, as typing does.
+
 ## [0.7.0] - 2026-12-23
 
 ### Added

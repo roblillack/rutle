@@ -29,6 +29,9 @@ include = [
 tdoc = { version = "0.13.0", default-features = false, features = ["markdown"] }
 unicode-segmentation = "1.10"
 
+[patch.crates-io]
+tdoc = { path = "../tdoc" }
+
 [dev-dependencies]
 insta = "1.34"
 rusttype = "0.9"
