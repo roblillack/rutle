@@ -12,6 +12,7 @@
 
 use super::footnotes;
 use super::inline_convert::{inline_to_spans, spans_to_inline};
+use super::locks;
 use super::reveal::{
     RevealStyle, clear_reveal_style, link_edge_at, next_tag_boundary, prev_tag_boundary,
     reveal_tag_count_at, reveal_tag_to_remove, unwrap_links,
@@ -648,6 +649,28 @@ impl Editor {
     /// Whether the leaf at `path` is a block of raw markup.
     fn is_raw_block_leaf(&self, path: &TreePath) -> bool {
         is_raw_block(&tree_walk::leaf_inline(&self.tdoc, path))
+    }
+
+    /// Whether the leaf at `path` is a block that must not be edited, see
+    /// [`Paragraph::is_locked`].
+    fn is_locked_leaf(&self, path: &TreePath) -> bool {
+        tree_walk::leaf_spans(&self.tdoc, path)
+            .is_some_and(|spans| matches!(spans, [span] if locks::is_locked(span)))
+    }
+
+    /// Call after an edit, and before [`Self::commit_undo_step`]: if the edit has damaged a
+    /// locked block (see [`Paragraph::is_locked`]), this takes it back and returns `true`.
+    /// Such a block can be moved, copied and deleted, but only as a whole, and it is
+    /// always a paragraph of its own.
+    pub fn revert_broken_locks(&mut self) -> bool {
+        if locks::are_intact(&self.tdoc.paragraphs) {
+            return false;
+        }
+        self.tdoc = self.undo_baseline.tdoc.clone();
+        self.selection = None;
+        self.normalize_cursor();
+        self.trigger_paragraph_change();
+        true
     }
 
     /// Whether two leaves have to stay apart, because one of them is a block of raw
@@ -2074,7 +2097,7 @@ impl Editor {
             return self.replace_selection_with_link(destination, &text);
         }
         let path = start.path.clone();
-        if self.is_atomic_leaf(&path) {
+        if self.is_atomic_leaf(&path) || self.is_locked_leaf(&path) {
             return Ok(());
         }
         let (from, to) = (start.offset, end.offset);
@@ -2183,7 +2206,7 @@ impl Editor {
         };
         let (start, end) = if a <= b { (a, b) } else { (b, a) };
         for path in self.leaf_paths() {
-            if path < start.path || path > end.path {
+            if path < start.path || path > end.path || self.is_locked_leaf(&path) {
                 continue;
             }
             let len = self.leaf_text_len(&path);
@@ -2731,7 +2754,7 @@ impl Editor {
     ) -> EditResult {
         let (start, end) = self.selection_or_cursor_range();
         for path in self.leaf_paths() {
-            if path < start.path || path > end.path {
+            if path < start.path || path > end.path || self.is_locked_leaf(&path) {
                 continue;
             }
             tree_edit::replace_leaf_variant(&mut self.tdoc, &path, &make);
@@ -2766,6 +2789,9 @@ impl Editor {
             let Some(path) = self.leaf_paths().get(k).cloned() else {
                 continue;
             };
+            if self.is_locked_leaf(&path) {
+                continue;
+            }
             match block_type {
                 BlockType::Paragraph => {
                     self.convert_pseudo_leaf(&path, |s| Paragraph::new_text().with_content(s));
@@ -4190,6 +4216,7 @@ impl Editor {
             self.trigger_paragraph_change();
             return Ok(());
         }
+        self.leave_raw_block();
         // Text pasted into a link becomes a part of it.
         if let [Paragraph::Text { content }] = &document.paragraphs[..]
             && self.cursor_inside_link()
