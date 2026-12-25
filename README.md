@@ -38,7 +38,7 @@ an application will need to host them and provide a fitting render context:
 ```toml
 [dependencies]
 rutle = "0.1"
-tdoc = "0.11"   # the document model rutle reads and edits
+tdoc = "0.14"   # the document model rutle reads and edits
 ```
 
 rutle works on a [`tdoc::Document`](https://docs.rs/tdoc) and nothing else —

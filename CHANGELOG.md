@@ -17,6 +17,10 @@ While pre-1.0, the minor version is bumped for breaking changes.
   them, and `Editor::revert_broken_locks()` takes back all other edits that would change
   one.
 
+### Changed
+
+- **Breaking:** the `tdoc` dependency is now `0.14`.
+
 ### Fixed
 
 - Pasting next to a block of raw markup starts a new paragraph, as typing does.
