@@ -10,6 +10,10 @@ While pre-1.0, the minor version is bumped for breaking changes.
 
 ## [Unreleased] - ReleaseDate
 
+### Changed
+
+- **Breaking:** the `tdoc` dependency is now `0.15`.
+
 ## [0.8.0] - 2026-12-25
 
 ### Added
